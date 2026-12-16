@@ -1,0 +1,90 @@
+//! Debug-only visual self-test: set `TMPLUS_SELFTEST=<dir>` and the app walks
+//! through every tab, saves a screenshot of each as a BMP, then exits.
+
+use crate::app::Tab;
+use eframe::egui;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+const STEPS: [Tab; 7] =
+    [Tab::Processes, Tab::Performance, Tab::Services, Tab::Startup, Tab::Network, Tab::FileLocks, Tab::History];
+const SETTLE: Duration = Duration::from_millis(3500);
+
+pub struct SelfTest {
+    dir: PathBuf,
+    step: usize,
+    started: Instant,
+    requested: bool,
+    saved: Arc<AtomicBool>,
+    ticked: bool,
+}
+
+pub enum Step {
+    Show(Tab, bool),
+    Wait,
+}
+
+impl SelfTest {
+    pub fn from_env() -> Option<Self> {
+        let dir = PathBuf::from(std::env::var_os("TMPLUS_SELFTEST")?);
+        std::fs::create_dir_all(&dir).ok()?;
+        Some(Self { dir, step: 0, started: Instant::now(), requested: false, saved: Arc::new(AtomicBool::new(false)), ticked: false })
+    }
+
+    /// Returns the tab to show; `true` the first frame of a new step.
+    pub fn tick(&mut self, ctx: &egui::Context) -> Step {
+        ctx.request_repaint_after(Duration::from_millis(100));
+        if !self.ticked {
+            self.ticked = true;
+            self.started = Instant::now();
+        }
+        if self.step >= STEPS.len() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return Step::Wait;
+        }
+        let tab = STEPS[self.step];
+        if self.saved.swap(false, Ordering::SeqCst) {
+            self.step += 1;
+            self.started = Instant::now();
+            self.requested = false;
+            return match STEPS.get(self.step) {
+                Some(t) => Step::Show(*t, true),
+                None => Step::Wait,
+            };
+        }
+        if !self.requested && self.started.elapsed() > SETTLE {
+            self.requested = true;
+            let path = self.dir.join(format!("{:02}-{tab:?}.bmp", self.step + 1));
+            let saved = self.saved.clone();
+            let ctx2 = ctx.clone();
+            ctx.request_screenshot(move |img| {
+                let _ = write_bmp(&path, &img);
+                saved.store(true, Ordering::SeqCst);
+                ctx2.request_repaint();
+            });
+        }
+        Step::Show(tab, self.step == 0 && self.started.elapsed() < Duration::from_millis(200))
+    }
+}
+
+fn write_bmp(path: &PathBuf, img: &egui::ColorImage) -> std::io::Result<()> {
+    let [w, h] = img.resolution();
+    let data_len = w * h * 4;
+    let mut out = Vec::with_capacity(54 + data_len);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&((54 + data_len) as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(w as i32).to_le_bytes());
+    out.extend_from_slice(&(-(h as i32)).to_le_bytes()); // top-down
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&[0u8; 24]);
+    for p in img.pixels() {
+        out.extend_from_slice(&[p.b(), p.g(), p.r(), 255]);
+    }
+    std::fs::write(path, out)
+}

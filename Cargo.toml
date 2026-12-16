@@ -1,0 +1,37 @@
+[package]
+name = "task-manager-plus"
+version = "0.1.0"
+edition = "2024"
+description = "A fast, informative task manager for Windows"
+
+[dependencies]
+chrono = "0.4.46"
+# OpenGL renderer: roughly half the memory of the default wgpu (DX12/Vulkan) backend.
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "system_fonts"] }
+egui_extras = "0.38.1"
+sysinfo = "0.40.5"
+winreg = "0.56.0"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_ProcessStatus",
+    "Win32_System_RestartManager",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# Keep debug builds responsive: optimise dependencies even in dev.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

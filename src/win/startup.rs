@@ -1,0 +1,191 @@
+//! Startup apps: registry Run keys and Startup folders, with the same
+//! enable/disable mechanism Windows' own Task Manager uses (StartupApproved).
+
+use std::borrow::Cow;
+use std::path::{Path, PathBuf};
+use winreg::RegKey;
+use winreg::RegValue;
+use winreg::enums::*;
+
+const APPROVED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Scope {
+    User,
+    Machine,
+}
+
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub name: String,
+    pub command: String,
+    /// Best-effort path of the executable that will run.
+    pub exe: Option<PathBuf>,
+    pub location: String,
+    pub scope: Scope,
+    pub enabled: bool,
+    approved_subkey: &'static str,
+}
+
+struct Source {
+    root: isize,
+    key: &'static str,
+    approved: &'static str,
+    label: &'static str,
+}
+
+const RUN_KEYS: [Source; 3] = [
+    Source { root: 0, key: r"Software\Microsoft\Windows\CurrentVersion\Run", approved: "Run", label: r"HKCU\…\Run" },
+    Source { root: 1, key: r"Software\Microsoft\Windows\CurrentVersion\Run", approved: "Run", label: r"HKLM\…\Run" },
+    Source {
+        root: 1,
+        key: r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run",
+        approved: "Run32",
+        label: r"HKLM\…\WOW6432Node\…\Run",
+    },
+];
+
+fn hive(root: isize) -> RegKey {
+    RegKey::predef(if root == 0 { HKEY_CURRENT_USER } else { HKEY_LOCAL_MACHINE })
+}
+
+fn scope_of(root: isize) -> Scope {
+    if root == 0 { Scope::User } else { Scope::Machine }
+}
+
+/// StartupApproved data: missing or even first byte = enabled, odd = disabled.
+fn is_enabled(root: isize, approved: &str, name: &str) -> bool {
+    hive(root)
+        .open_subkey(format!(r"{APPROVED}\{approved}"))
+        .and_then(|k| k.get_raw_value(name))
+        .map(|v| v.bytes.first().is_none_or(|b| b & 1 == 0))
+        .unwrap_or(true)
+}
+
+pub fn list() -> Vec<Entry> {
+    let mut out = Vec::new();
+    for src in &RUN_KEYS {
+        let Ok(key) = hive(src.root).open_subkey(src.key) else { continue };
+        for (name, value) in key.enum_values().flatten() {
+            if !matches!(value.vtype, REG_SZ | REG_EXPAND_SZ) {
+                continue;
+            }
+            let command = reg_string(&value.bytes);
+            if command.trim().is_empty() {
+                continue;
+            }
+            out.push(Entry {
+                enabled: is_enabled(src.root, src.approved, &name),
+                exe: exe_from_command(&command),
+                name,
+                command,
+                location: src.label.to_string(),
+                scope: scope_of(src.root),
+                approved_subkey: src.approved,
+            });
+        }
+    }
+    let folders = [
+        (0, std::env::var("APPDATA").ok(), "Startup folder (user)"),
+        (1, std::env::var("ProgramData").ok(), "Startup folder (all users)"),
+    ];
+    for (root, base, label) in folders {
+        let Some(base) = base else { continue };
+        let dir = Path::new(&base).join(r"Microsoft\Windows\Start Menu\Programs\Startup");
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for f in rd.flatten() {
+            let file_name = f.file_name().to_string_lossy().to_string();
+            if file_name.eq_ignore_ascii_case("desktop.ini") {
+                continue;
+            }
+            let path = f.path();
+            out.push(Entry {
+                enabled: is_enabled(root, "StartupFolder", &file_name),
+                name: path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or(file_name),
+                command: path.display().to_string(),
+                exe: Some(path),
+                location: label.to_string(),
+                scope: scope_of(root),
+                approved_subkey: "StartupFolder",
+            });
+        }
+    }
+    out.sort_by_key(|e| e.name.to_lowercase());
+    out
+}
+
+pub fn set_enabled(e: &Entry, enabled: bool) -> Result<(), String> {
+    let root = if e.scope == Scope::User { 0 } else { 1 };
+    let (key, _) = hive(root)
+        .create_subkey(format!(r"{APPROVED}\{}", e.approved_subkey))
+        .map_err(|err| format!("{err} (try running as administrator)"))?;
+    let value_name = if e.approved_subkey == "StartupFolder" {
+        e.exe.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().to_string()).unwrap_or_default()
+    } else {
+        e.name.clone()
+    };
+    let mut bytes = vec![0u8; 12];
+    bytes[0] = if enabled { 0x02 } else { 0x03 };
+    if !enabled {
+        // Windows stores the time the entry was disabled as a FILETIME.
+        let ft = filetime_now();
+        bytes[4..12].copy_from_slice(&ft.to_le_bytes());
+    }
+    key.set_raw_value(value_name, &RegValue { bytes: Cow::Owned(bytes), vtype: REG_BINARY })
+        .map_err(|err| format!("{err} (try running as administrator)"))
+}
+
+fn filetime_now() -> u64 {
+    let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    (unix.as_nanos() / 100) as u64 + 116_444_736_000_000_000
+}
+
+fn reg_string(bytes: &[u8]) -> String {
+    let wide: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    super::from_wide_buf(&wide)
+}
+
+fn expand_env(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        match after.find('%') {
+            Some(end) => {
+                let var = &after[..end];
+                match std::env::var(var) {
+                    Ok(v) => out.push_str(&v),
+                    Err(_) => {
+                        out.push('%');
+                        out.push_str(var);
+                        out.push('%');
+                    }
+                }
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push_str(&rest[start..]);
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Pull the executable path out of a Run-key command line.
+pub fn exe_from_command(cmd: &str) -> Option<PathBuf> {
+    let cmd = expand_env(cmd.trim());
+    let path = if let Some(rest) = cmd.strip_prefix('"') {
+        rest.split('"').next()?.to_string()
+    } else {
+        let lower = cmd.to_lowercase();
+        match lower.find(".exe") {
+            Some(i) => cmd[..i + 4].to_string(),
+            None => cmd.split_whitespace().next()?.to_string(),
+        }
+    };
+    let p = PathBuf::from(path);
+    if p.is_absolute() { Some(p) } else { None }
+}
