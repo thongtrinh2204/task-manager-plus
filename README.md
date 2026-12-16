@@ -57,3 +57,7 @@ src/
   ui/            one module per tab, plus charts and widgets
   win/           Win32 wrappers: processes, services, startup, connections, file locks, exe metadata
 ```
+
+## License
+
+[MIT](LICENSE)
