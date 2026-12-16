@@ -28,6 +28,8 @@ cargo run --release
 
 The optimised binary is `target\release\task-manager-plus.exe`; it is self-contained and can be copied anywhere.
 
+The icon and version info are embedded at build time, which needs a resource compiler: `rc.exe` from the Windows SDK on the MSVC toolchain, or `windres` (part of MinGW/binutils) on the GNU toolchain.
+
 ## Notes
 
 - **Administrator rights.** Without elevation you can see everything but cannot control services, other users' or system processes, or machine-wide (HKLM) startup entries. Use *Run as administrator* in the header.
@@ -47,8 +49,10 @@ $env:TMPLUS_SELFTEST = "$env:TEMP\tmplus-shots"; cargo run
 ## Layout
 
 ```
+build.rs         renders the icon to a multi-size .ico and embeds it with version info
 src/
-  main.rs        window setup and generated icon
+  main.rs        window setup
+  icon.rs        the app icon, drawn in code (shared by the window and the .exe)
   app.rs         shell: header, metric cards, tabs, status bar, navigation
   sampler.rs     background thread that owns sysinfo and publishes snapshots
   history.rs     7-day binary history store
