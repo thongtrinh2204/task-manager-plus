@@ -229,6 +229,26 @@ impl App {
                         }
                     }
                     ui.separator();
+                    ui.menu_button("Desktop gadgets", |ui| {
+                        ui.set_min_width(220.0);
+                        let mut s = self.shared.settings.lock().unwrap();
+                        ui.checkbox(&mut s.gadgets.shown, RichText::new("Show gadgets").strong());
+                        ui.add_enabled_ui(s.gadgets.shown, |ui| {
+                            for kind in crate::gadgets::Kind::ALL {
+                                ui.checkbox(&mut s.gadgets.items[kind as usize].on, kind.label());
+                            }
+                            ui.separator();
+                            ui.checkbox(&mut s.gadgets.on_top, "Stay on top");
+                            if ui.button("Reset positions").clicked() {
+                                for g in &mut s.gadgets.items {
+                                    g.pos = None;
+                                }
+                                ui.close();
+                            }
+                        });
+                        ui.label(RichText::new("Drag to move · right-click for options").size(11.0).color(theme::TEXT_DIM));
+                    });
+                    ui.separator();
                     ui.label(RichText::new("Appearance").size(12.0).color(theme::TEXT_DIM));
                     {
                         let mut s = self.shared.settings.lock().unwrap();
@@ -458,6 +478,8 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Gadgets first: every early return below must keep them alive.
+        crate::gadgets::show_all(&ctx, &self.shared);
 
         // Closing hides to the tray (unless disabled); Exit lives in the tray menu.
         if ctx.input(|i| i.viewport().close_requested()) {

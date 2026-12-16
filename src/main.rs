@@ -2,6 +2,7 @@
 
 mod alerts;
 mod app;
+mod gadgets;
 mod history;
 mod icon;
 mod sampler;

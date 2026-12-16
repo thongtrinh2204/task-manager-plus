@@ -102,6 +102,31 @@ pub struct Settings {
     pub interval_ms: u64,
     pub appearance: crate::win::glass::Backdrop,
     pub alerts: Alerts,
+    pub gadgets: Gadgets,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct GadgetCfg {
+    pub on: bool,
+    /// Last screen position (top-left, points); None = place automatically.
+    pub pos: Option<[f32; 2]>,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Gadgets {
+    /// Master switch: gadgets are on the desktop.
+    pub shown: bool,
+    pub on_top: bool,
+    /// Indexed by `gadgets::Kind as usize`.
+    pub items: Vec<GadgetCfg>,
+}
+
+impl Default for Gadgets {
+    fn default() -> Self {
+        let on = |b: bool| GadgetCfg { on: b, pos: None };
+        // Overview and CPU are pre-selected for when the user first turns gadgets on.
+        Self { shown: false, on_top: true, items: vec![on(true), on(true), on(false), on(false), on(false), on(false)] }
+    }
 }
 
 impl Default for Settings {
@@ -112,6 +137,7 @@ impl Default for Settings {
             interval_ms: 1000,
             appearance: crate::win::glass::Backdrop::Acrylic,
             alerts: Alerts::default(),
+            gadgets: Gadgets::default(),
         }
     }
 }
@@ -155,6 +181,19 @@ impl Settings {
         a.disk_on = b("alerts.disk_on", a.disk_on);
         a.disk_free_pct = f("alerts.disk_free_pct", a.disk_free_pct);
         a.exclusions = kv.get("alerts.exclusions").map(|v| v.to_string()).unwrap_or_default();
+        let g = &mut s.gadgets;
+        g.shown = b("gadgets.shown", g.shown);
+        g.on_top = b("gadgets.on_top", g.on_top);
+        for (i, key) in crate::gadgets::KEYS.iter().enumerate() {
+            if let Some(v) = kv.get(format!("gadget.{key}").as_str()) {
+                let parts: Vec<&str> = v.split(',').map(str::trim).collect();
+                let item = &mut g.items[i];
+                item.on = parts.first() == Some(&"true");
+                if let (Some(x), Some(y)) = (parts.get(1).and_then(|x| x.parse().ok()), parts.get(2).and_then(|y| y.parse().ok())) {
+                    item.pos = Some([x, y]);
+                }
+            }
+        }
         s
     }
 
@@ -191,6 +230,15 @@ impl Settings {
             a.disk_free_pct,
             a.exclusions.replace('\n', " "),
         );
+        let mut text = text;
+        text.push_str(&format!("gadgets.shown = {}\ngadgets.on_top = {}\n", self.gadgets.shown, self.gadgets.on_top));
+        for (i, key) in crate::gadgets::KEYS.iter().enumerate() {
+            let g = &self.gadgets.items[i];
+            match g.pos {
+                Some([x, y]) => text.push_str(&format!("gadget.{key} = {},{x:.0},{y:.0}\n", g.on)),
+                None => text.push_str(&format!("gadget.{key} = {}\n", g.on)),
+            }
+        }
         let _ = std::fs::create_dir_all(data_dir());
         let p = path();
         let tmp = p.with_extension("tmp");

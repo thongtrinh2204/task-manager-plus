@@ -70,3 +70,26 @@ pub fn apply(hwnd: HWND, mode: Backdrop) -> bool {
     }
     ok || mode == Backdrop::Solid
 }
+
+/// Gadget windows are borderless, but still carry caption/system-menu styles,
+/// and DWM draws faint caption buttons once the frame is extended over them.
+/// Strip those styles so only our content shows.
+pub fn strip_caption(hwnd: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let cleaned = style & !(WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0 | WS_THICKFRAME.0);
+        if cleaned != style {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, cleaned as isize);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+}

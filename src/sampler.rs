@@ -138,6 +138,8 @@ pub struct Shared {
     sigs: Mutex<HashMap<PathBuf, Signature>>,
     sig_requested: Mutex<HashSet<PathBuf>>,
     sig_tx: Mutex<Option<Sender<PathBuf>>>,
+    /// Open gadget windows, repainted after every sample (even when the main window is hidden).
+    pub gadget_viewports: Mutex<Vec<egui::ViewportId>>,
 }
 
 impl Shared {
@@ -192,6 +194,7 @@ pub fn start(ctx: egui::Context, settings: Settings, visible: bool) -> Arc<Share
         sigs: Mutex::new(HashMap::new()),
         sig_requested: Mutex::new(HashSet::new()),
         sig_tx: Mutex::new(None),
+        gadget_viewports: Mutex::new(Vec::new()),
     });
     crate::win::tray::start(shared.clone(), ctx.clone());
 
@@ -502,6 +505,9 @@ fn sample_loop(shared: Arc<Shared>, ctx: egui::Context) {
         }
         if visible && (!paused || !fired.is_empty()) {
             ctx.request_repaint();
+        }
+        for id in shared.gadget_viewports.lock().unwrap().iter() {
+            ctx.request_repaint_of(*id);
         }
     }
 }

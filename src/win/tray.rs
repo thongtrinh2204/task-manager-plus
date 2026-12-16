@@ -25,6 +25,7 @@ const ID_ALERTS: usize = 2;
 const ID_PAUSE_ALERTS: usize = 3;
 const ID_AUTOSTART: usize = 4;
 const ID_EXIT: usize = 5;
+const ID_GADGETS: usize = 6;
 
 /// What the UI should do after the tray brought the window back.
 pub const OPEN_NONE: u8 = 0;
@@ -62,7 +63,19 @@ pub fn acquire_instance(wait: bool) -> Option<InstanceGuard> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(if wait { 8 } else { 0 });
     loop {
         unsafe {
-            if let Ok(h) = CreateMutexW(None, true, w!("Local\\TaskManagerPlus.SingleInstance")) {
+            // A test instance with its own data folder gets its own lock, so it never
+            // hands off to (or blocks) the user's real instance.
+            let name = match std::env::var("TMPLUS_DATA_DIR") {
+                Ok(d) => {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    d.hash(&mut h);
+                    format!("Local\\TaskManagerPlus.SingleInstance.{:x}", h.finish())
+                }
+                Err(_) => "Local\\TaskManagerPlus.SingleInstance".to_string(),
+            };
+            let name_w = super::wide(&name);
+            if let Ok(h) = CreateMutexW(None, true, PCWSTR(name_w.as_ptr())) {
                 if windows::Win32::Foundation::GetLastError() != windows::Win32::Foundation::ERROR_ALREADY_EXISTS {
                     return Some(InstanceGuard(h));
                 }
@@ -74,9 +87,11 @@ pub fn acquire_instance(wait: bool) -> Option<InstanceGuard> {
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
-    unsafe {
-        if let Ok(h) = FindWindowW(CLASS, PCWSTR::null()) {
-            let _ = PostMessageW(Some(h), show_message_id(), WPARAM(0), LPARAM(0));
+    if std::env::var_os("TMPLUS_DATA_DIR").is_none() {
+        unsafe {
+            if let Ok(h) = FindWindowW(CLASS, PCWSTR::null()) {
+                let _ = PostMessageW(Some(h), show_message_id(), WPARAM(0), LPARAM(0));
+            }
         }
     }
     None
@@ -258,7 +273,10 @@ fn drain_queue(hwnd: HWND) {
 
 fn show_menu(hwnd: HWND) {
     let Some(st) = STATE.get() else { return };
-    let alerts_on = st.shared.settings.lock().unwrap().alerts.enabled;
+    let (alerts_on, gadgets_on) = {
+        let s = st.shared.settings.lock().unwrap();
+        (s.alerts.enabled, s.gadgets.shown)
+    };
     let autostart = super::startup::autostart_enabled();
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
@@ -269,6 +287,7 @@ fn show_menu(hwnd: HWND) {
         };
         item(ID_OPEN, "Open Task Manager+", false);
         item(ID_ALERTS, "Alerts…", false);
+        item(ID_GADGETS, "Show desktop gadgets", gadgets_on);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         item(ID_PAUSE_ALERTS, "Pause alerts", !alerts_on);
         item(ID_AUTOSTART, "Start with Windows", autostart);
@@ -300,6 +319,13 @@ fn on_command(id: usize) {
             if let Err(e) = super::startup::set_autostart(!on) {
                 notify("Task Manager+", &format!("Could not change startup setting: {e}"), true);
             }
+        }
+        ID_GADGETS => {
+            let mut s = st.shared.settings.lock().unwrap();
+            s.gadgets.shown = !s.gadgets.shown;
+            s.save();
+            drop(s);
+            st.ctx.request_repaint();
         }
         ID_EXIT => exit_app(),
         _ => {}
