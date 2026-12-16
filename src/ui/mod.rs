@@ -1,5 +1,7 @@
 //! UI: shared helpers plus one module per tab.
 
+pub mod alerts;
+pub mod details;
 pub mod filelocks;
 pub mod hardware;
 pub mod history;
@@ -102,7 +104,8 @@ impl Toasts {
                 for t in &self.items {
                     let c = if t.error { theme::DANGER } else { theme::OK };
                     egui::Frame::new()
-                        .fill(theme::CARD)
+                        .fill(theme::popup())
+                        .shadow(egui::Shadow { offset: [0, 6], blur: 18, spread: 0, color: egui::Color32::from_black_alpha(90) })
                         .stroke(egui::Stroke::new(1.0, theme::alpha(c, 0.7)))
                         .corner_radius(8)
                         .inner_margin(egui::Margin::symmetric(14, 10))

@@ -6,13 +6,19 @@ A fast, informative task manager for Windows, written in Rust (egui + sysinfo + 
 
 | Tab | What it does |
 | --- | --- |
-| **Processes** | Grouped into *Apps*, *Background* and *Windows* processes, with real icons and friendly names. CPU, memory, disk read/write and GPU per process, heat-mapped. Sort by any column, search by name / PID / path / command line. End task, end process tree (with confirmation for critical system processes), set priority, open file location, jump to the process's network connections. |
+| **Processes** | Grouped into *Apps*, *Background* and *Windows* processes, or as a parent/child **tree**. Real icons and friendly names; CPU, memory, disk read/write and GPU per process, heat-mapped. Sort by any column, search by name / PID / path / command line. End task or process tree, **suspend / resume**, **efficiency mode**, set priority, **create a full memory dump**, open file location, jump to network connections. Badges flag suspended, efficiency-mode and **unsigned** executables. |
+| **Process details** | Double-click a process: path, command line, working directory, user, parent, priority, **Authenticode signature** (embedded or catalog) and **SHA-256** with a VirusTotal lookup; plus **Modules** (DLLs with versions), **Threads** (with names and CPU time), **Handles** (files, registry keys, mutexes… with names) and **Environment**. |
 | **Performance** | Live charts for CPU (plus every logical core), memory, each disk, each network adapter and each GPU, with detail stats and top consumers. |
 | **Services** | All Win32 services: status, startup type, PID, account and description. Start / stop / restart and change startup type (Automatic, delayed, Manual, Disabled). |
 | **Startup** | Run-key and Startup-folder entries with publisher and icon. Enable/disable uses the same `StartupApproved` switch as Windows Settings, so it is fully reversible. |
 | **Network** | Every TCP/UDP (v4/v6) endpoint with its owning process: filter by established / listening, hide loopback, search by address or port, end the owning process. |
 | **File locks** | Drop a file or folder (or paste a path) to see which processes hold it open, via the Restart Manager API. |
-| **History** | Up to 7 days of CPU, memory, disk, network and GPU history with range picker and a synced hover crosshair. |
+| **History** | Up to 7 days of CPU, memory, disk, network and GPU history. Hover any moment to see **which processes were responsible**, and a table lists the heaviest processes over the range. |
+| **Alerts** | Rules for a process hogging the CPU (sustained), a process using too much memory, a **possible memory leak** (steady growth over a window), system memory nearly full, and low disk space. Windows notifications, an alert log, exclusions, and optional automatic actions (lower priority / efficiency mode). |
+
+**Liquid glass look.** On Windows 11 the window uses the system Acrylic backdrop (a live blur of whatever is behind it), with translucent panes, specular rim highlights and soft colour glows. *Settings › Appearance* switches between Liquid glass, Mica (tinted by your wallpaper, stays on when the window is inactive) and Solid. Older Windows versions fall back to Solid automatically.
+
+**Runs in the background.** Closing the window keeps Task Manager+ in the notification area, so history and alerts keep working; exit from the tray icon's menu. *Settings › Start with Windows* launches it hidden at sign-in. Only one instance runs at a time: launching it again brings the existing window back.
 
 The header cards (CPU, Memory, Disk, Network, GPU) are always visible; click one to open it in Performance. The *System info* panel lists the machine's CPU, memory, GPU, disks, network adapters and board.
 
@@ -33,12 +39,21 @@ The icon and version info are embedded at build time, which needs a resource com
 ## Notes
 
 - **Administrator rights.** Without elevation you can see everything but cannot control services, other users' or system processes, or machine-wide (HKLM) startup entries. Use *Run as administrator* in the header.
-- **History** is recorded every 10 s while the app is running, to `%LOCALAPPDATA%\TaskManagerPlus\history.bin` (about 2.5 MB per week). Records older than 7 days are pruned on start.
+- **Data** lives in `%LOCALAPPDATA%\TaskManagerPlus`: `history.bin` (system metrics every 10 s, ~2.5 MB/week), `processes.bin` (top processes per record), `alerts.log`, `settings.ini`, and `Dumps\`. History older than 7 days is pruned on start.
+- **Command line:** `--minimized` starts hidden in the tray (used by *Start with Windows*).
+- **While hidden** it samples every 2 s or more and skips work only the window needs: about 0.2% CPU and 80 MB.
+- **Signature checks** run lazily, for executables outside the Windows folder that are on screen, on a background-priority thread, with revocation checks disabled so nothing goes to the network.
 - **Footprint.** About 100 MB of memory and well under 1% CPU at a 1 s update rate. It renders with OpenGL rather than wgpu (roughly half the memory), and fonts for CJK and other scripts are pulled from Windows on first use instead of being preloaded.
 - **GPU** figures come from the Windows `GPU Engine` performance counters (the busiest engine, like Task Manager).
 - **Per-process network throughput** is not shown: Windows only exposes it through ETW tracing. The Network tab shows each process's connections instead.
 
 ## Development
+
+```powershell
+cargo test
+```
+
+`TMPLUS_DATA_DIR` points the app at a different data folder, so tests never touch your real history or settings.
 
 Debug builds have a visual self-test: it opens every tab, saves a screenshot of each as BMP into the given folder and exits.
 
@@ -55,11 +70,15 @@ src/
   icon.rs        the app icon, drawn in code (shared by the window and the .exe)
   app.rs         shell: header, metric cards, tabs, status bar, navigation
   sampler.rs     background thread that owns sysinfo and publishes snapshots
-  history.rs     7-day binary history store
+  history.rs     7-day binary history store (system metrics + top processes)
+  alerts.rs      alert rules engine and alert log
+  settings.rs    settings.ini load/save
   theme.rs       colours, fonts, formatting
   selftest.rs    debug-only screenshot walkthrough
   ui/            one module per tab, plus charts and widgets
-  win/           Win32 wrappers: processes, services, startup, connections, file locks, exe metadata
+  win/           Win32 wrappers: processes (suspend, efficiency, dumps), services, startup,
+                 connections, file locks, exe metadata, tray + single instance, signatures,
+                 and process inspection (modules, threads, handles)
 ```
 
 ## License

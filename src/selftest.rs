@@ -8,8 +8,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-const STEPS: [Tab; 7] =
-    [Tab::Processes, Tab::Performance, Tab::Services, Tab::Startup, Tab::Network, Tab::FileLocks, Tab::History];
+/// (tab, setup code handled by the app on the step's first frame, file name)
+pub const STEPS: [(Tab, u8, &str); 12] = [
+    (Tab::Processes, 0, "Processes"),
+    (Tab::Processes, 1, "Tree-DetailsGeneral"),
+    (Tab::Processes, 2, "DetailsModules"),
+    (Tab::Processes, 3, "DetailsThreads"),
+    (Tab::Processes, 4, "DetailsHandles"),
+    (Tab::Performance, 0, "Performance"),
+    (Tab::Services, 0, "Services"),
+    (Tab::Startup, 0, "Startup"),
+    (Tab::Network, 0, "Network"),
+    (Tab::FileLocks, 0, "FileLocks"),
+    (Tab::History, 0, "History"),
+    (Tab::Alerts, 0, "Alerts"),
+];
 const SETTLE: Duration = Duration::from_millis(3500);
 
 pub struct SelfTest {
@@ -22,7 +35,8 @@ pub struct SelfTest {
 }
 
 pub enum Step {
-    Show(Tab, bool),
+    /// tab, setup code, first frame of the step
+    Show(Tab, u8, bool),
     Wait,
 }
 
@@ -41,22 +55,22 @@ impl SelfTest {
             self.started = Instant::now();
         }
         if self.step >= STEPS.len() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            return Step::Wait;
+            // Not a window close: that would just hide to the tray.
+            crate::win::tray::exit_app();
         }
-        let tab = STEPS[self.step];
+        let (tab, setup, file) = STEPS[self.step];
         if self.saved.swap(false, Ordering::SeqCst) {
             self.step += 1;
             self.started = Instant::now();
             self.requested = false;
             return match STEPS.get(self.step) {
-                Some(t) => Step::Show(*t, true),
+                Some((t, s, _)) => Step::Show(*t, *s, true),
                 None => Step::Wait,
             };
         }
         if !self.requested && self.started.elapsed() > SETTLE {
             self.requested = true;
-            let path = self.dir.join(format!("{:02}-{tab:?}.bmp", self.step + 1));
+            let path = self.dir.join(format!("{:02}-{file}.bmp", self.step + 1));
             let saved = self.saved.clone();
             let ctx2 = ctx.clone();
             ctx.request_screenshot(move |img| {
@@ -65,7 +79,7 @@ impl SelfTest {
                 ctx2.request_repaint();
             });
         }
-        Step::Show(tab, self.step == 0 && self.started.elapsed() < Duration::from_millis(200))
+        Step::Show(tab, setup, self.step == 0 && self.started.elapsed() < Duration::from_millis(200))
     }
 }
 

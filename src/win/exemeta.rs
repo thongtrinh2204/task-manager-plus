@@ -29,7 +29,7 @@ pub fn load(path: &Path) -> ExeMeta {
     ExeMeta { description, company, icon: small_icon(path) }
 }
 
-fn version_strings(path: &Path) -> (Option<String>, Option<String>) {
+pub fn version_strings(path: &Path) -> (Option<String>, Option<String>) {
     let p = wide(&path.to_string_lossy());
     unsafe {
         let size = GetFileVersionInfoSizeW(PCWSTR(p.as_ptr()), None);

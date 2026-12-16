@@ -16,11 +16,20 @@ pub enum Tab {
     Network,
     FileLocks,
     History,
+    Alerts,
 }
 
 impl Tab {
-    const ALL: [Tab; 7] =
-        [Tab::Processes, Tab::Performance, Tab::Services, Tab::Startup, Tab::Network, Tab::FileLocks, Tab::History];
+    pub const ALL: [Tab; 8] = [
+        Tab::Processes,
+        Tab::Performance,
+        Tab::Services,
+        Tab::Startup,
+        Tab::Network,
+        Tab::FileLocks,
+        Tab::History,
+        Tab::Alerts,
+    ];
     fn label(self) -> &'static str {
         match self {
             Tab::Processes => "Processes",
@@ -30,6 +39,7 @@ impl Tab {
             Tab::Network => "Network",
             Tab::FileLocks => "File locks",
             Tab::History => "History",
+            Tab::Alerts => "Alerts",
         }
     }
     fn search_hint(self) -> &'static str {
@@ -81,7 +91,7 @@ pub struct App {
     icons: Icons,
     toasts: Toasts,
     tab: Tab,
-    search: [String; 7],
+    search: [String; 8],
     elevated: bool,
     processes: ui::processes::View,
     performance: ui::performance::View,
@@ -90,6 +100,16 @@ pub struct App {
     network: ui::network::View,
     locks: ui::filelocks::View,
     history: ui::history::View,
+    alerts: ui::alerts::View,
+    /// Alert log length when the Alerts tab was last viewed (for the badge).
+    alerts_seen: usize,
+    /// Last settings written to disk, to save only on change.
+    saved_settings: crate::settings::Settings,
+    /// Started with --minimized: keep the window hidden until eframe has
+    /// finished showing it (it makes new windows visible after the first frame).
+    start_hidden_frames: u32,
+    /// Backdrop currently applied to the window (None until the window exists).
+    applied_backdrop: Option<win::glass::Backdrop>,
     #[cfg(debug_assertions)]
     selftest: Option<crate::selftest::SelfTest>,
     #[cfg(debug_assertions)]
@@ -97,10 +117,18 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        theme::install(&cc.egui_ctx);
+    pub fn new(cc: &eframe::CreationContext<'_>, start_hidden: bool) -> Self {
+        let settings = crate::settings::Settings::load();
+        theme::install(&cc.egui_ctx, settings.appearance != win::glass::Backdrop::Solid);
+        let shared = sampler::start(cc.egui_ctx.clone(), settings.clone(), !start_hidden);
+        let alerts_seen = shared.alert_log.lock().unwrap().len();
         Self {
-            shared: sampler::start(cc.egui_ctx.clone()),
+            shared,
+            alerts: Default::default(),
+            alerts_seen,
+            saved_settings: settings,
+            start_hidden_frames: if start_hidden { 30 } else { 0 },
+            applied_backdrop: None,
             snap: None,
             last_seq: 0,
             live: Live::default(),
@@ -136,9 +164,22 @@ impl App {
             ui.add_space(6.0);
             ui.label(RichText::new("Task Manager+").size(17.0).strong());
             ui.add_space(18.0);
+            let unread = self.shared.alert_log.lock().unwrap().len().saturating_sub(self.alerts_seen);
             for t in Tab::ALL {
                 let selected = self.tab == t;
-                let text = RichText::new(t.label()).size(14.0).color(if selected { theme::TEXT } else { theme::TEXT_DIM });
+                let label = if t == Tab::Alerts && unread > 0 && !selected {
+                    format!("Alerts ({unread})")
+                } else {
+                    t.label().to_string()
+                };
+                let color = if t == Tab::Alerts && unread > 0 && !selected {
+                    theme::WARN
+                } else if selected {
+                    theme::TEXT
+                } else {
+                    theme::TEXT_DIM
+                };
+                let text = RichText::new(label).size(14.0).color(color);
                 let r = ui.add(egui::Button::new(text).frame(false).min_size(vec2(0.0, 30.0)));
                 if selected {
                     let rr = r.rect;
@@ -165,14 +206,49 @@ impl App {
                     .clicked()
                 {
                     match win::process::relaunch_as_admin() {
-                        Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                        // The elevated instance waits for this one to go away.
+                        Ok(()) => win::tray::exit_app(),
                         Err(e) => self.toasts.err(e),
                     }
                 }
 
+                ui.menu_button("Settings", |ui| {
+                    ui.set_min_width(260.0);
+                    let mut s = self.shared.settings.lock().unwrap();
+                    ui.checkbox(&mut s.close_to_tray, "Keep running in the tray when closed")
+                        .on_hover_text("Closing the window hides it; history and alerts keep working. Exit from the tray icon.");
+                    drop(s);
+                    let mut auto = win::startup::autostart_enabled();
+                    if ui
+                        .checkbox(&mut auto, "Start with Windows (in the tray)")
+                        .on_hover_text("Records history and watches for alerts from sign-in")
+                        .changed()
+                    {
+                        if let Err(e) = win::startup::set_autostart(auto) {
+                            self.toasts.err(format!("Startup setting: {e}"));
+                        }
+                    }
+                    ui.separator();
+                    ui.label(RichText::new("Appearance").size(12.0).color(theme::TEXT_DIM));
+                    {
+                        let mut s = self.shared.settings.lock().unwrap();
+                        for b in win::glass::Backdrop::ALL {
+                            ui.radio_value(&mut s.appearance, b, b.label());
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("Open data folder").clicked() {
+                        let _ = win::process::reveal_in_explorer(&crate::history::path());
+                        ui.close();
+                    }
+                    if ui.button(RichText::new("Exit Task Manager+").color(theme::DANGER)).clicked() {
+                        win::tray::exit_app();
+                    }
+                });
+
                 let paused = self.shared.paused.load(Ordering::Relaxed);
                 if ui
-                    .selectable_label(paused, if paused { "▶ Resume" } else { "‖ Pause" })
+                    .selectable_label(paused, if paused { "▸ Resume" } else { "‖ Pause" })
                     .on_hover_text("Freeze the display (history keeps recording)")
                     .clicked()
                 {
@@ -196,6 +272,7 @@ impl App {
                         }
                     });
                 self.shared.interval_ms.store(ms, Ordering::Relaxed);
+                self.shared.settings.lock().unwrap().interval_ms = ms;
 
                 if self.tab.has_search() {
                     let idx = self.search_index();
@@ -370,7 +447,87 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// Transparent in glass mode so the Windows backdrop shows through.
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        if theme::glass() {
+            [0.0, 0.0, 0.0, 0.0]
+        } else {
+            egui::Color32::from_rgb(0x12, 0x14, 0x19).to_normalized_gamma_f32()
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+
+        // Closing hides to the tray (unless disabled); Exit lives in the tray menu.
+        if ctx.input(|i| i.viewport().close_requested()) {
+            let to_tray = self.shared.settings.lock().unwrap().close_to_tray;
+            if to_tray {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                win::tray::hide_app();
+                let mut s = self.shared.settings.lock().unwrap();
+                if !s.tray_notice_shown {
+                    s.tray_notice_shown = true;
+                    win::tray::notify(
+                        "Task Manager+ is still running",
+                        "It keeps recording history and watching for alerts. Right-click the tray icon to exit.",
+                        false,
+                    );
+                }
+                return;
+            }
+            win::tray::exit_app();
+        }
+        // `visible` starts false with --minimized; the tray sets it when the user opens us.
+        if self.start_hidden_frames > 0 && self.shared.visible.load(Ordering::Relaxed) {
+            self.start_hidden_frames = 0;
+        }
+        if self.start_hidden_frames > 0 {
+            self.start_hidden_frames -= 1;
+            if win::tray::app_window_visible() {
+                win::tray::hide_app();
+            }
+            if self.start_hidden_frames > 0 {
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            }
+            return;
+        }
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let shown = !minimized && win::tray::app_window_visible();
+        self.shared.visible.store(shown, Ordering::Relaxed);
+
+        // Persist settings changed from anywhere (menus, Alerts tab, tray).
+        let current = self.shared.settings.lock().unwrap().clone();
+        if current != self.saved_settings {
+            current.save();
+            self.saved_settings = current;
+        }
+
+        if self.shared.open_request.swap(win::tray::OPEN_NONE, Ordering::Relaxed) == win::tray::OPEN_ALERTS {
+            self.tab = Tab::Alerts;
+        }
+        if !shown {
+            return;
+        }
+
+        // Apply the Windows backdrop once the window exists, and on every change.
+        let wanted = self.shared.settings.lock().unwrap().appearance;
+        if self.applied_backdrop != Some(wanted)
+            && let Some(hwnd) = win::tray::app_window()
+        {
+            let ok = win::glass::apply(hwnd, wanted);
+            theme::set_glass(&ctx, ok && wanted != win::glass::Backdrop::Solid);
+            if !ok {
+                self.toasts.err("Glass needs Windows 11 (22H2 or later); using the solid look.");
+                self.shared.settings.lock().unwrap().appearance = win::glass::Backdrop::Solid;
+            }
+            self.applied_backdrop = Some(if ok { wanted } else { win::glass::Backdrop::Solid });
+        }
+        theme::paint_glows(&ctx);
+        if self.tab == Tab::Alerts {
+            self.alerts_seen = self.shared.alert_log.lock().unwrap().len();
+        }
+
         if let Some(s) = self.shared.latest()
             && s.seq != self.last_seq
         {
@@ -382,22 +539,27 @@ impl eframe::App for App {
             self.live.push(&s);
             self.snap = Some(s);
         }
-        let ctx = ui.ctx().clone();
 
         #[cfg(debug_assertions)]
         if let Some(t) = &mut self.selftest
             && self.snap.is_some()
-            && let crate::selftest::Step::Show(tab, first) = t.tick(&ctx)
+            && let crate::selftest::Step::Show(tab, setup, first) = t.tick(&ctx)
         {
             self.tab = tab;
             if first && tab == Tab::FileLocks {
                 // Our own history file is held open by the sampler: a guaranteed hit.
                 self.locks.start_scan(&ctx, crate::history::path());
             }
+            if first
+                && setup > 0
+                && let Some(snap) = &self.snap
+            {
+                self.processes.selftest_setup(&ctx, snap, setup);
+            }
         }
 
         egui::Panel::top("header")
-            .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(14, 8)))
+            .frame(egui::Frame::new().fill(theme::bg()).inner_margin(egui::Margin::symmetric(14, 8)))
             .show(ui, |ui| self.header(ui));
 
         let Some(snap) = self.snap.clone() else {
@@ -408,18 +570,18 @@ impl eframe::App for App {
         };
 
         egui::Panel::top("metrics")
-            .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin { left: 14, right: 14, top: 2, bottom: 10 }))
+            .frame(egui::Frame::new().fill(theme::bg()).inner_margin(egui::Margin { left: 14, right: 14, top: 2, bottom: 10 }))
             .show(ui, |ui| self.metric_cards(ui, &snap));
 
         egui::Panel::bottom("status")
-            .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(14, 5)))
+            .frame(egui::Frame::new().fill(theme::bg()).inner_margin(egui::Margin::symmetric(14, 5)))
             .show(ui, |ui| self.status_bar(ui, &snap));
 
         let mut nav = None;
         let idx = self.search_index();
         let search = self.search[idx].clone();
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::same(12)))
+            .frame(egui::Frame::new().fill(theme::panel()).inner_margin(egui::Margin::same(12)))
             .show(ui, |ui| {
                 let mut cx = Cx {
                     snap: &snap,
@@ -438,6 +600,7 @@ impl eframe::App for App {
                     Tab::Network => self.network.ui(ui, &mut cx),
                     Tab::FileLocks => self.locks.ui(ui, &mut cx),
                     Tab::History => self.history.ui(ui, &mut cx),
+                    Tab::Alerts => self.alerts.ui(ui, &mut cx),
                 }
             });
         if let Some(n) = nav {
@@ -451,7 +614,7 @@ impl eframe::App for App {
 fn logo(ui: &mut egui::Ui) {
     let (rect, _) = ui.allocate_exact_size(vec2(26.0, 26.0), egui::Sense::hover());
     let p = ui.painter();
-    p.rect_filled(rect, 7, theme::CARD);
+    p.rect_filled(rect, 7, theme::card());
     p.rect_stroke(rect, 7, egui::Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Inside);
     let l = rect.left() + 4.0;
     let w = rect.width() - 8.0;

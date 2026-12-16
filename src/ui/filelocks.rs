@@ -57,7 +57,7 @@ impl View {
         // Drop zone
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 84.0), Sense::hover());
         let accent = if hovering { theme::CPU } else { theme::BORDER };
-        ui.painter().rect_filled(rect, 10, if hovering { theme::alpha(theme::CPU, 0.08) } else { theme::CARD });
+        ui.painter().rect_filled(rect, 10, if hovering { theme::alpha(theme::CPU, 0.08) } else { theme::card() });
         ui.painter().rect_stroke(rect, 10, egui::Stroke::new(1.5, accent), egui::StrokeKind::Inside);
         ui.painter().text(
             rect.center() - vec2(0.0, 10.0),

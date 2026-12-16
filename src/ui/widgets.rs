@@ -56,7 +56,7 @@ pub fn chart(ui: &mut egui::Ui, size: Vec2, lines: &[Line], scale: Scale, grid: 
         Scale::Auto => nice_bytes(lines.iter().map(|l| l.data.max()).fold(0.0, f32::max) * 1.1),
     };
     if grid {
-        painter.rect_filled(rect, 6, theme::alpha(theme::BG, 0.6));
+        painter.rect_filled(rect, 6, theme::alpha(theme::bg(), 0.6));
         let gs = Stroke::new(1.0, theme::alpha(theme::BORDER, 0.6));
         for i in 1..4 {
             let y = rect.top() + rect.height() * i as f32 / 4.0;
@@ -129,11 +129,9 @@ pub fn metric_card(
 ) -> egui::Response {
     let height = 86.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    // Unclipped painter for the surface so its shadow can spill outside the card.
+    ui.painter().extend(theme::surface(rect, 12.0, resp.hovered(), selected.then_some(color)));
     let painter = ui.painter_at(rect);
-    let fill = if resp.hovered() { theme::CARD_HOVER } else { theme::CARD };
-    painter.rect_filled(rect, 10, fill);
-    let border = if selected { theme::alpha(color, 0.8) } else { theme::BORDER };
-    painter.rect_stroke(rect, 10, Stroke::new(1.0, border), egui::StrokeKind::Inside);
 
     let pad = 12.0;
     painter.circle_filled(pos2(rect.left() + pad + 3.0, rect.top() + pad + 7.0), 3.5, color);
@@ -186,13 +184,22 @@ pub fn bar(ui: &mut egui::Ui, width: f32, fraction: f32, color: Color32) {
 
 /// Card-style container.
 pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    egui::Frame::new()
-        .fill(theme::CARD)
-        .stroke(Stroke::new(1.0, theme::BORDER))
-        .corner_radius(10)
-        .inner_margin(egui::Margin::same(12))
-        .show(ui, add)
-        .inner
+    glass_frame(ui, 12, 12.0, add).inner
+}
+
+/// A frame whose background is a glass surface (or a plain card in solid mode).
+/// The surface is painted *behind* the content once its size is known.
+pub fn glass_frame<R>(
+    ui: &mut egui::Ui,
+    margin: i8,
+    radius: f32,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    let slot = ui.painter().add(egui::Shape::Noop);
+    let inner = egui::Frame::new().corner_radius(radius as u8).inner_margin(egui::Margin::same(margin)).show(ui, add);
+    let hovered = ui.rect_contains_pointer(inner.response.rect) && inner.response.sense.senses_click();
+    ui.painter().set(slot, egui::Shape::Vec(theme::surface(inner.response.rect, radius, hovered, None)));
+    inner
 }
 
 /// Label-over-value block with a fixed minimum width; never wraps mid-word.

@@ -12,12 +12,7 @@ fn block(
     title: &str,
     add: impl FnOnce(&mut egui::Ui),
 ) -> egui::Response {
-    let r = egui::Frame::new()
-        .fill(theme::CARD)
-        .stroke(egui::Stroke::new(1.0, theme::BORDER))
-        .corner_radius(8)
-        .inner_margin(egui::Margin::same(10))
-        .show(ui, |ui| {
+    let r = super::widgets::glass_frame(ui, 10, 10.0, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(egui::vec2(4.0, 14.0), Sense::hover());

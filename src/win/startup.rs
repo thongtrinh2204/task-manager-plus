@@ -189,3 +189,43 @@ pub fn exe_from_command(cmd: &str) -> Option<PathBuf> {
     let p = PathBuf::from(path);
     if p.is_absolute() { Some(p) } else { None }
 }
+
+// ------------------------------------------------------------ our own autostart
+
+const AUTOSTART_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const AUTOSTART_NAME: &str = "Task Manager+";
+
+fn autostart_command() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    Some(format!("\"{}\" --minimized", exe.display()))
+}
+
+/// Whether this executable is registered to start (minimized) at sign-in.
+pub fn autostart_enabled() -> bool {
+    let Some(want) = autostart_command() else { return false };
+    let registered: Option<String> =
+        RegKey::predef(HKEY_CURRENT_USER).open_subkey(AUTOSTART_KEY).and_then(|k| k.get_value(AUTOSTART_NAME)).ok();
+    registered.is_some_and(|r| r.eq_ignore_ascii_case(&want))
+        && is_enabled(0, "Run", AUTOSTART_NAME)
+}
+
+pub fn set_autostart(on: bool) -> Result<(), String> {
+    let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(AUTOSTART_KEY).map_err(|e| e.to_string())?;
+    if on {
+        let cmd = autostart_command().ok_or("cannot locate executable")?;
+        key.set_value(AUTOSTART_NAME, &cmd).map_err(|e| e.to_string())?;
+        // Clear any "disabled" flag left by Settings › Startup apps.
+        if let Ok(approved) =
+            RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(format!(r"{APPROVED}\Run"), KEY_SET_VALUE)
+        {
+            let _ = approved.delete_value(AUTOSTART_NAME);
+        }
+        Ok(())
+    } else {
+        match key.delete_value(AUTOSTART_NAME) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}

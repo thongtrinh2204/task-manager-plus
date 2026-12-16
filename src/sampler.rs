@@ -1,13 +1,16 @@
 //! Background sampling thread. Owns all `sysinfo` state, publishes immutable
 //! snapshots for the UI, writes history, and loads exe metadata lazily.
 
+use crate::alerts::{self, Alert};
 use crate::history::{self, Field};
+use crate::settings::Settings;
+use crate::win::trust::{self, Signature};
 use crate::win::exemeta::{self, ExeMeta};
 use crate::win::process::pids_with_windows;
 use eframe::egui;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -35,6 +38,8 @@ pub struct ProcInfo {
     pub start_time: u64,
     pub run_time: u64,
     pub status: String,
+    /// Efficiency mode (EcoQoS) is on. Only sampled while the window is visible.
+    pub eco: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -124,6 +129,15 @@ pub struct Shared {
     meta: Mutex<HashMap<PathBuf, Arc<ExeMeta>>>,
     meta_requested: Mutex<HashSet<PathBuf>>,
     meta_tx: Mutex<Option<Sender<PathBuf>>>,
+    /// The main window is on screen (not hidden in the tray, not minimised).
+    pub visible: AtomicBool,
+    /// Set by the tray to ask the UI to open a tab (see `win::tray::OPEN_*`).
+    pub open_request: AtomicU8,
+    pub settings: Mutex<Settings>,
+    pub alert_log: Mutex<VecDeque<Alert>>,
+    sigs: Mutex<HashMap<PathBuf, Signature>>,
+    sig_requested: Mutex<HashSet<PathBuf>>,
+    sig_tx: Mutex<Option<Sender<PathBuf>>>,
 }
 
 impl Shared {
@@ -140,6 +154,19 @@ impl Shared {
         None
     }
 
+    /// Authenticode status for an exe, verified lazily on a low-priority thread.
+    pub fn signature(&self, path: &PathBuf) -> Option<Signature> {
+        if let Some(s) = self.sigs.lock().unwrap().get(path) {
+            return Some(s.clone());
+        }
+        if self.sig_requested.lock().unwrap().insert(path.clone())
+            && let Some(tx) = &*self.sig_tx.lock().unwrap()
+        {
+            let _ = tx.send(path.clone());
+        }
+        None
+    }
+
     pub fn request_meta(&self, path: &PathBuf) {
         if self.meta_requested.lock().unwrap().insert(path.clone())
             && let Some(tx) = &*self.meta_tx.lock().unwrap()
@@ -149,16 +176,35 @@ impl Shared {
     }
 }
 
-pub fn start(ctx: egui::Context) -> Arc<Shared> {
+pub fn start(ctx: egui::Context, settings: Settings, visible: bool) -> Arc<Shared> {
     let shared = Arc::new(Shared {
         latest: Mutex::new(None),
-        interval_ms: AtomicU64::new(1000),
+        interval_ms: AtomicU64::new(settings.interval_ms),
         paused: AtomicBool::new(false),
         hardware: OnceLock::new(),
         meta: Mutex::new(HashMap::new()),
         meta_requested: Mutex::new(HashSet::new()),
         meta_tx: Mutex::new(None),
+        visible: AtomicBool::new(visible),
+        open_request: AtomicU8::new(0),
+        settings: Mutex::new(settings),
+        alert_log: Mutex::new(alerts::load_log()),
+        sigs: Mutex::new(HashMap::new()),
+        sig_requested: Mutex::new(HashSet::new()),
+        sig_tx: Mutex::new(None),
     });
+    crate::win::tray::start(shared.clone(), ctx.clone());
+
+    let (stx, srx) = channel::<PathBuf>();
+    *shared.sig_tx.lock().unwrap() = Some(stx);
+    {
+        let shared = shared.clone();
+        let ctx = ctx.clone();
+        std::thread::Builder::new()
+            .name("signatures".into())
+            .spawn(move || sig_loop(srx, shared, ctx))
+            .expect("spawn signature thread");
+    }
 
     let (tx, rx) = channel::<PathBuf>();
     *shared.meta_tx.lock().unwrap() = Some(tx);
@@ -199,6 +245,20 @@ fn meta_loop(rx: Receiver<PathBuf>, shared: Arc<Shared>, ctx: egui::Context) {
     }
 }
 
+fn sig_loop(rx: Receiver<PathBuf>, shared: Arc<Shared>, ctx: egui::Context) {
+    // Background mode lowers this thread's CPU *and* I/O priority: verifying
+    // signatures reads whole executables and must not compete with the user.
+    unsafe {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+    }
+    while let Ok(path) = rx.recv() {
+        let sig = trust::check(&path);
+        shared.sigs.lock().unwrap().insert(path, sig);
+        ctx.request_repaint();
+    }
+}
+
 fn proc_kind() -> ProcessRefreshKind {
     ProcessRefreshKind::nothing()
         .with_cpu()
@@ -222,14 +282,20 @@ fn sample_loop(shared: Arc<Shared>, ctx: egui::Context) {
 
     let _ = shared.hardware.set(hardware(&sys));
     let mut history = history::Writer::open();
+    let mut engine = alerts::Engine::default();
+    let mut last_tooltip = Instant::now() - Duration::from_secs(60);
     let mut seq = 0u64;
     let mut last = Instant::now();
     let logical = sys.cpus().len().max(1) as f32;
 
     loop {
         // The first tick only needs a short CPU delta, so the UI fills in quickly.
+        let visible = shared.visible.load(Ordering::Relaxed);
         let interval = if seq == 0 {
             Duration::from_millis(250)
+        } else if !visible {
+            // In the tray only history and alerts need data: sample less often.
+            Duration::from_millis(shared.interval_ms.load(Ordering::Relaxed).max(2000))
         } else {
             Duration::from_millis(shared.interval_ms.load(Ordering::Relaxed).max(250))
         };
@@ -256,7 +322,9 @@ fn sample_loop(shared: Arc<Shared>, ctx: egui::Context) {
             g.refresh(true);
         }
 
-        let windows = pids_with_windows();
+        let visible = shared.visible.load(Ordering::Relaxed);
+        // Window ownership and efficiency mode only matter for the on-screen table.
+        let windows = if visible { pids_with_windows() } else { HashSet::new() };
         let procs: Vec<ProcInfo> = sys
             .processes()
             .values()
@@ -286,13 +354,16 @@ fn sample_loop(shared: Arc<Shared>, ctx: egui::Context) {
                     start_time: p.start_time(),
                     run_time: p.run_time(),
                     status: p.status().to_string(),
+                    eco: visible && crate::win::process::efficiency(pid).unwrap_or(false),
                 }
             })
             .collect();
 
-        for p in &procs {
-            if let Some(exe) = &p.exe {
-                shared.request_meta(exe);
+        if visible {
+            for p in &procs {
+                if let Some(exe) = &p.exe {
+                    shared.request_meta(exe);
+                }
             }
         }
 
@@ -396,9 +467,40 @@ fn sample_loop(shared: Arc<Shared>, ctx: egui::Context) {
         rec[Field::NetRx as usize] = snap.net_rx as f32;
         rec[Field::NetTx as usize] = snap.net_tx as f32;
         rec[Field::Gpu as usize] = snap.gpu.unwrap_or(0.0);
-        history.push(rec);
-        if !paused {
+        history.push(rec, &snap.procs);
+
+        // Alerts run whether or not the window is visible.
+        let cfg = shared.settings.lock().unwrap().alerts.clone();
+        let fired = engine.evaluate(&snap, &cfg);
+        if !fired.is_empty() {
+            let mut log = shared.alert_log.lock().unwrap();
+            for a in &fired {
+                if cfg.notify {
+                    let title = format!("{}: {}", a.kind.label(), a.subject);
+                    let body = if a.action == "Notified" { a.detail.clone() } else { format!("{}. {}.", a.detail, a.action) };
+                    crate::win::tray::notify(&title, &body, true);
+                }
+                log.push_back(a.clone());
+            }
+            while log.len() > alerts::LOG_KEEP {
+                log.pop_front();
+            }
+        }
+
+        if last_tooltip.elapsed() >= Duration::from_secs(2) {
+            last_tooltip = Instant::now();
+            crate::win::tray::set_tooltip(&format!(
+                "Task Manager+\nCPU {} · Memory {}{}",
+                crate::theme::pct(snap.cpu),
+                crate::theme::pct(snap.mem_pct()),
+                snap.gpu.map(|g| format!(" · GPU {}", crate::theme::pct(g))).unwrap_or_default()
+            ));
+        }
+
+        if !paused || !visible {
             *shared.latest.lock().unwrap() = Some(Arc::new(snap));
+        }
+        if visible && (!paused || !fired.is_empty()) {
             ctx.request_repaint();
         }
     }

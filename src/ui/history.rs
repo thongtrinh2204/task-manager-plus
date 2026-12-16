@@ -3,7 +3,8 @@
 use super::widgets::{area, card, nice_bytes};
 use super::{Job, dim};
 use crate::app::Cx;
-use crate::history::{self, Field, Record};
+use crate::history::{self, Field, ProcEntry, ProcRecord, Record};
+use std::collections::HashMap;
 use crate::theme;
 use chrono::{Local, TimeZone};
 use eframe::egui::{self, Color32, Pos2, RichText, Sense, Shape, Stroke, pos2, vec2};
@@ -48,7 +49,8 @@ enum Unit {
 pub struct View {
     range: Range,
     recs: Vec<Record>,
-    job: Job<Vec<Record>>,
+    procs: Vec<ProcRecord>,
+    job: Job<(Vec<Record>, Vec<ProcRecord>)>,
     loaded_at: Option<Instant>,
     loaded_range: Option<Range>,
     hover_t: Option<i64>,
@@ -56,28 +58,38 @@ pub struct View {
 
 impl Default for View {
     fn default() -> Self {
-        Self { range: Range::H1, recs: vec![], job: Job::default(), loaded_at: None, loaded_range: None, hover_t: None }
+        Self {
+            range: Range::H1,
+            recs: vec![],
+            procs: vec![],
+            job: Job::default(),
+            loaded_at: None,
+            loaded_range: None,
+            hover_t: None,
+        }
     }
 }
 
 impl View {
     pub fn ui(&mut self, ui: &mut egui::Ui, _cx: &mut Cx) {
         let ctx = ui.ctx().clone();
-        if let Some(r) = self.job.poll() {
+        if let Some((r, p)) = self.job.poll() {
             self.recs = r;
+            self.procs = p;
         }
         let stale = self.loaded_at.is_none_or(|t| t.elapsed() > Duration::from_secs(history::RECORD_EVERY_SECS as u64));
         if !self.job.running() && (stale || self.loaded_range != Some(self.range)) {
             let since = history::now_unix() - self.range.secs();
             self.loaded_at = Some(Instant::now());
             self.loaded_range = Some(self.range);
-            self.job.spawn(&ctx, move || history::load(since));
+            self.job.spawn(&ctx, move || (history::load(since), history::load_procs(since)));
         }
         ctx.request_repaint_after(Duration::from_secs(5));
 
         let t1 = history::now_unix();
         let t0 = t1 - self.range.secs();
         let recs: Vec<&Record> = self.recs.iter().filter(|r| r.ts >= t0).collect();
+        let procs: Vec<&ProcRecord> = self.procs.iter().filter(|r| r.ts >= t0).collect();
 
         ui.horizontal(|ui| {
             ui.label(RichText::new("History").size(16.0).strong());
@@ -130,14 +142,24 @@ impl View {
 
         let mut hover_next = None;
         egui::ScrollArea::vertical().id_salt("hist-scroll").show(ui, |ui| {
-            let charts: [(&str, Unit, &[(Field, Color32, &str)]); 5] = [
-                ("CPU", Unit::Pct, &[(Field::Cpu, theme::CPU, "CPU")]),
-                ("Memory", Unit::Pct, &[(Field::MemPct, theme::MEM, "In use")]),
-                ("Disk", Unit::Rate, &[(Field::DiskRead, theme::DISK, "Read"), (Field::DiskWrite, theme::secondary(theme::DISK), "Write")]),
-                ("Network", Unit::Rate, &[(Field::NetRx, theme::NET, "Receive"), (Field::NetTx, theme::secondary(theme::NET), "Send")]),
-                ("GPU", Unit::Pct, &[(Field::Gpu, theme::GPU, "GPU")]),
+            let charts: [(&str, Unit, &[(Field, Color32, &str)], Option<ProcMetric>); 5] = [
+                ("CPU", Unit::Pct, &[(Field::Cpu, theme::CPU, "CPU")], Some(ProcMetric::Cpu)),
+                ("Memory", Unit::Pct, &[(Field::MemPct, theme::MEM, "In use")], Some(ProcMetric::Mem)),
+                (
+                    "Disk",
+                    Unit::Rate,
+                    &[(Field::DiskRead, theme::DISK, "Read"), (Field::DiskWrite, theme::secondary(theme::DISK), "Write")],
+                    Some(ProcMetric::Disk),
+                ),
+                (
+                    "Network",
+                    Unit::Rate,
+                    &[(Field::NetRx, theme::NET, "Receive"), (Field::NetTx, theme::secondary(theme::NET), "Send")],
+                    None,
+                ),
+                ("GPU", Unit::Pct, &[(Field::Gpu, theme::GPU, "GPU")], Some(ProcMetric::Gpu)),
             ];
-            for (title, unit, fields) in charts {
+            for (title, unit, fields, metric) in charts {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(title).strong());
                     for (_, c, name) in fields {
@@ -146,11 +168,13 @@ impl View {
                         ui.label(dim(*name));
                     }
                 });
-                if let Some(t) = hist_chart(ui, &recs, t0, t1, fields, unit, 130.0, self.hover_t, self.range) {
+                let top = metric.map(|m| (m, procs.as_slice()));
+                if let Some(t) = hist_chart(ui, &recs, top, t0, t1, fields, unit, 130.0, self.hover_t, self.range) {
                     hover_next = Some(t);
                 }
                 ui.add_space(10.0);
             }
+            top_table(ui, &procs, recs.len());
         });
         self.hover_t = hover_next;
     }
@@ -160,6 +184,7 @@ impl View {
 fn hist_chart(
     ui: &mut egui::Ui,
     recs: &[&Record],
+    top: Option<(ProcMetric, &[&ProcRecord])>,
     t0: i64,
     t1: i64,
     fields: &[(Field, Color32, &str)],
@@ -173,7 +198,7 @@ fn hist_chart(
     let (resp, painter) = ui.allocate_painter(vec2(w, height + 18.0), Sense::hover());
     let full = resp.rect;
     let rect = egui::Rect::from_min_max(pos2(full.left() + axis_w, full.top()), pos2(full.right(), full.top() + height));
-    painter.rect_filled(rect, 6, theme::alpha(theme::BG, 0.6));
+    painter.rect_filled(rect, 6, theme::alpha(theme::bg(), 0.6));
 
     // bucketise
     let n = ((rect.width() / 3.0) as usize).clamp(10, 600);
@@ -289,6 +314,20 @@ fn hist_chart(
                     (Some(v), Unit::Rate) => format!("{name}: {}", theme::rate(v as f64)),
                 });
             }
+            // Who was responsible: top processes during this bucket.
+            if let Some((metric, precs)) = top {
+                let b0 = t0 + (span * i as f64 / n as f64) as i64;
+                let b1 = t0 + (span * (i + 1) as f64 / n as f64) as i64;
+                let in_bucket: Vec<&ProcRecord> =
+                    precs.iter().copied().filter(|r| r.ts >= b0 && r.ts < b1.max(b0 + history::RECORD_EVERY_SECS)).collect();
+                let leaders = leaders(&in_bucket, metric, 3);
+                if !leaders.is_empty() {
+                    lines.push(String::new());
+                    for (name, v) in leaders {
+                        lines.push(format!("{}  {}", short(&name), metric.fmt(v)));
+                    }
+                }
+            }
             let text = lines.join("\n");
             let galley = painter.layout_no_wrap(text, egui::FontId::proportional(12.0), theme::TEXT);
             let size = galley.size() + vec2(14.0, 10.0);
@@ -297,10 +336,112 @@ fn hist_chart(
                 pos.x = x - 10.0 - size.x;
             }
             let bg = egui::Rect::from_min_size(pos, size);
-            painter.rect_filled(bg, 6, theme::alpha(theme::CARD, 0.95));
+            painter.rect_filled(bg, 6, theme::alpha(theme::card(), 0.95));
             painter.rect_stroke(bg, 6, Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Inside);
             painter.galley(pos + vec2(7.0, 5.0), galley, theme::TEXT);
         }
     }
     hovered
+}
+
+#[derive(Clone, Copy)]
+enum ProcMetric {
+    Cpu,
+    Mem,
+    Disk,
+    Gpu,
+}
+
+impl ProcMetric {
+    fn get(self, e: &ProcEntry) -> f32 {
+        match self {
+            ProcMetric::Cpu => e.cpu,
+            ProcMetric::Mem => e.mem,
+            ProcMetric::Disk => e.disk,
+            ProcMetric::Gpu => e.gpu,
+        }
+    }
+    fn fmt(self, v: f32) -> String {
+        match self {
+            ProcMetric::Cpu | ProcMetric::Gpu => theme::pct(v),
+            ProcMetric::Mem => theme::bytes_f(v as f64),
+            ProcMetric::Disk => theme::rate(v as f64),
+        }
+    }
+}
+
+fn short(name: &str) -> &str {
+    name.strip_suffix(".exe").unwrap_or(name)
+}
+
+/// Average of a metric per process name across records (0 where absent).
+fn leaders(recs: &[&ProcRecord], metric: ProcMetric, count: usize) -> Vec<(String, f32)> {
+    if recs.is_empty() {
+        return vec![];
+    }
+    let mut sum: HashMap<&str, f32> = HashMap::new();
+    for r in recs {
+        for e in &r.entries {
+            *sum.entry(e.name.as_str()).or_default() += metric.get(e);
+        }
+    }
+    let n = recs.len() as f32;
+    let mut v: Vec<(String, f32)> = sum.into_iter().map(|(k, s)| (k.to_string(), s / n)).filter(|(_, v)| *v > 0.0).collect();
+    v.sort_by(|a, b| b.1.total_cmp(&a.1));
+    v.truncate(count);
+    v
+}
+
+/// "Heaviest processes in this range" table under the charts.
+fn top_table(ui: &mut egui::Ui, recs: &[&ProcRecord], _samples: usize) {
+    #[derive(Default)]
+    struct Agg {
+        cpu_sum: f32,
+        cpu_peak: f32,
+        mem_sum: f32,
+        mem_peak: f32,
+        disk_bytes: f64,
+        gpu_sum: f32,
+    }
+    if recs.is_empty() {
+        return;
+    }
+    let n = recs.len() as f32;
+    let mut by: HashMap<&str, Agg> = HashMap::new();
+    for r in recs {
+        for e in &r.entries {
+            let a = by.entry(e.name.as_str()).or_default();
+            a.cpu_sum += e.cpu;
+            a.cpu_peak = a.cpu_peak.max(e.cpu);
+            a.mem_sum += e.mem;
+            a.mem_peak = a.mem_peak.max(e.mem);
+            a.disk_bytes += e.disk as f64 * history::RECORD_EVERY_SECS as f64;
+            a.gpu_sum += e.gpu;
+        }
+    }
+    let mut rows: Vec<(&str, Agg)> = by.into_iter().collect();
+    rows.sort_by(|a, b| b.1.cpu_sum.total_cmp(&a.1.cpu_sum));
+    rows.truncate(15);
+    card(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new("Heaviest processes in this range").strong());
+        ui.label(dim("Averages across the range; a process counts as 0 while it isn't among the top consumers."));
+        ui.add_space(4.0);
+        egui::Grid::new("hist-top").num_columns(7).striped(true).spacing([22.0, 4.0]).show(ui, |ui| {
+            for h in ["Process", "Avg CPU", "Peak CPU", "Avg memory", "Peak memory", "Disk I/O", "Avg GPU"] {
+                ui.label(dim(h));
+            }
+            ui.end_row();
+            for (name, a) in rows {
+                ui.label(short(name));
+                ui.label(theme::pct(a.cpu_sum / n));
+                ui.label(theme::pct(a.cpu_peak));
+                ui.label(theme::bytes_f((a.mem_sum / n) as f64));
+                ui.label(theme::bytes_f(a.mem_peak as f64));
+                ui.label(theme::bytes_f(a.disk_bytes));
+                ui.label(if a.gpu_sum > 0.0 { theme::pct(a.gpu_sum / n) } else { String::new() });
+                ui.end_row();
+            }
+        });
+    });
 }

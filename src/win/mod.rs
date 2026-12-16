@@ -2,10 +2,14 @@
 
 pub mod exemeta;
 pub mod filelock;
+pub mod glass;
+pub mod inspect;
 pub mod netconn;
 pub mod process;
 pub mod services;
 pub mod startup;
+pub mod tray;
+pub mod trust;
 
 /// NUL-terminated UTF-16 for Win32 `PCWSTR` arguments.
 pub fn wide(s: &str) -> Vec<u16> {

@@ -2,13 +2,15 @@
 
 use super::wide;
 use std::collections::HashSet;
-use std::path::Path;
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
+use std::path::{Path, PathBuf};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM};
 use windows::Win32::System::Threading::{
-    ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetPriorityClass, HIGH_PRIORITY_CLASS,
-    IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_CREATION_FLAGS,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_TERMINATE,
-    REALTIME_PRIORITY_CLASS, SetPriorityClass, TerminateProcess,
+    ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetPriorityClass, GetProcessInformation,
+    HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_CREATION_FLAGS,
+    PROCESS_DUP_HANDLE, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+    PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SET_INFORMATION, PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE, PROCESS_VM_READ, ProcessPowerThrottling,
+    REALTIME_PRIORITY_CLASS, SetPriorityClass, SetProcessInformation, TerminateProcess,
 };
 use windows::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -134,6 +136,11 @@ fn shell_execute(verb: &str, file: &str, params: &str) -> Result<(), String> {
     if r.0 as isize > 32 { Ok(()) } else { Err(format!("ShellExecute failed ({})", r.0 as isize)) }
 }
 
+/// Open a URL in the default browser.
+pub fn open_url(url: &str) -> Result<(), String> {
+    shell_execute("open", url, "")
+}
+
 /// Open Explorer with the file selected.
 pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
     shell_execute("open", "explorer.exe", &format!("/select,\"{}\"", path.display()))
@@ -146,5 +153,164 @@ pub fn is_elevated() -> bool {
 /// Relaunch this executable elevated (UAC prompt). Caller should exit on success.
 pub fn relaunch_as_admin() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    shell_execute("runas", &exe.to_string_lossy(), "")
+    shell_execute("runas", &exe.to_string_lossy(), "--wait-instance")
+}
+
+// ------------------------------------------------------------ efficiency mode
+
+fn throttle_state(on: bool) -> PROCESS_POWER_THROTTLING_STATE {
+    PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: if on { PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 },
+    }
+}
+
+/// Windows 11 "Efficiency mode": EcoQoS execution-speed throttling plus idle
+/// priority, which is exactly what Task Manager applies.
+pub fn set_efficiency(pid: u32, on: bool) -> Result<(), String> {
+    unsafe {
+        let h = OpenProcess(PROCESS_SET_INFORMATION, false, pid).map_err(|e| e.message())?;
+        let st = throttle_state(on);
+        let r = SetProcessInformation(
+            h,
+            ProcessPowerThrottling,
+            (&st as *const PROCESS_POWER_THROTTLING_STATE).cast(),
+            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        )
+        .and_then(|_| SetPriorityClass(h, if on { IDLE_PRIORITY_CLASS } else { NORMAL_PRIORITY_CLASS }))
+        .map_err(|e| e.message());
+        let _ = CloseHandle(h);
+        r
+    }
+}
+
+/// Whether a process is in efficiency mode (None if it can't be queried).
+pub fn efficiency(pid: u32) -> Option<bool> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut st = PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ..Default::default() };
+        let r = GetProcessInformation(
+            h,
+            ProcessPowerThrottling,
+            (&mut st as *mut PROCESS_POWER_THROTTLING_STATE).cast(),
+            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        );
+        let _ = CloseHandle(h);
+        r.ok()?;
+        Some(st.ControlMask & st.StateMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED != 0)
+    }
+}
+
+// ------------------------------------------------------------ suspend / resume
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtSuspendProcess(process: HANDLE) -> i32;
+    fn NtResumeProcess(process: HANDLE) -> i32;
+}
+
+fn nt_call(pid: u32, f: unsafe extern "system" fn(HANDLE) -> i32) -> Result<(), String> {
+    unsafe {
+        let h = OpenProcess(PROCESS_SUSPEND_RESUME, false, pid).map_err(|e| e.message())?;
+        let status = f(h);
+        let _ = CloseHandle(h);
+        if status >= 0 { Ok(()) } else { Err(format!("NTSTATUS 0x{:08X}", status as u32)) }
+    }
+}
+
+pub fn suspend(pid: u32) -> Result<(), String> {
+    nt_call(pid, NtSuspendProcess)
+}
+
+pub fn resume(pid: u32) -> Result<(), String> {
+    nt_call(pid, NtResumeProcess)
+}
+
+// ------------------------------------------------------------ dump files
+
+pub fn dumps_dir() -> PathBuf {
+    crate::history::data_dir().join("Dumps")
+}
+
+/// Write a full-memory dump (like Task Manager's "Create memory dump file").
+pub fn create_dump(pid: u32, name: &str) -> Result<PathBuf, String> {
+    use windows::Win32::Storage::FileSystem::{CREATE_ALWAYS, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_NONE};
+    use windows::Win32::System::Diagnostics::Debug::*;
+    let dir = dumps_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let stem = name.trim_end_matches(".exe");
+    let path = dir.join(format!("{stem}_{pid}_{}.dmp", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+    let p = wide(&path.to_string_lossy());
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_DUP_HANDLE, false, pid)
+            .map_err(|e| e.message())?;
+        let file = match CreateFileW(
+            PCWSTR(p.as_ptr()),
+            0x4000_0000, // GENERIC_WRITE
+            FILE_SHARE_NONE,
+            None,
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        ) {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = CloseHandle(h);
+                return Err(e.message());
+            }
+        };
+        let kind = MINIDUMP_TYPE(
+            MiniDumpWithFullMemory.0
+                | MiniDumpWithHandleData.0
+                | MiniDumpWithUnloadedModules.0
+                | MiniDumpWithFullMemoryInfo.0
+                | MiniDumpWithThreadInfo.0,
+        );
+        let r = MiniDumpWriteDump(h, pid, file, kind, None, None, None).map_err(|e| e.message());
+        let _ = CloseHandle(file);
+        let _ = CloseHandle(h);
+        if r.is_err() {
+            let _ = std::fs::remove_file(&path);
+        }
+        r.map(|_| path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Exercises the process actions on a throwaway child process.
+    #[test]
+    fn actions_on_a_child_process() {
+        let dir = std::env::temp_dir().join(format!("tmplus-test-{}", std::process::id()));
+        // SAFETY: single-threaded at this point of the test; only this test reads it.
+        unsafe { std::env::set_var("TMPLUS_DATA_DIR", &dir) };
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn ping");
+        let pid = child.id();
+
+        suspend(pid).expect("suspend");
+        resume(pid).expect("resume");
+
+        set_efficiency(pid, true).expect("efficiency on");
+        assert_eq!(efficiency(pid), Some(true));
+        assert_eq!(priority(pid), Some(Priority::Idle));
+        set_efficiency(pid, false).expect("efficiency off");
+        assert_eq!(efficiency(pid), Some(false));
+
+        set_priority(pid, Priority::BelowNormal).expect("priority");
+        assert_eq!(priority(pid), Some(Priority::BelowNormal));
+
+        let dump = create_dump(pid, "PING.EXE").expect("dump");
+        assert!(std::fs::metadata(&dump).map(|m| m.len() > 0).unwrap_or(false), "dump written");
+
+        kill(pid).expect("kill");
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

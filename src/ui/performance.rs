@@ -109,17 +109,10 @@ impl View {
                     for e in &entries {
                         let selected = e.item == self.selected;
                         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 62.0), Sense::click());
+                        ui.painter().extend(theme::surface(rect, 10.0, resp.hovered(), selected.then_some(e.color)));
                         let p = ui.painter_at(rect);
-                        let bg = if selected {
-                            theme::alpha(e.color, 0.14)
-                        } else if resp.hovered() {
-                            theme::CARD_HOVER
-                        } else {
-                            theme::CARD
-                        };
-                        p.rect_filled(rect, 8, bg);
                         if selected {
-                            p.rect_stroke(rect, 8, egui::Stroke::new(1.0, theme::alpha(e.color, 0.7)), egui::StrokeKind::Inside);
+                            p.rect_filled(rect, 10, theme::alpha(e.color, 0.10));
                         }
                         // mini chart on the left
                         let mini = egui::Rect::from_min_size(rect.min + vec2(8.0, 10.0), vec2(70.0, 42.0));
