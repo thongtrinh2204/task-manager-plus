@@ -43,9 +43,9 @@ The icon and version info are embedded at build time, which needs a resource com
 - **Administrator rights.** Without elevation you can see everything but cannot control services, other users' or system processes, or machine-wide (HKLM) startup entries. Use *Run as administrator* in the header.
 - **Data** lives in `%LOCALAPPDATA%\TaskManagerPlus`: `history.bin` (system metrics every 10 s, ~2.5 MB/week), `processes.bin` (top processes per record), `alerts.log`, `settings.ini`, and `Dumps\`. History older than 7 days is pruned on start.
 - **Command line:** `--minimized` starts hidden in the tray (used by *Start with Windows*).
-- **While hidden** it samples every 2 s or more and skips work only the window needs: about 0.2% CPU and 80 MB.
+- **While hidden** in the tray it samples every 2 s or more, skips work only the window needs, and hands its resident memory back to Windows: about 0.2% CPU and a ~10 MB working set (re-trimmed every minute).
 - **Signature checks** run lazily, for executables outside the Windows folder that are on screen, on a background-priority thread, with revocation checks disabled so nothing goes to the network.
-- **Footprint.** About 100 MB of memory and well under 1% CPU at a 1 s update rate. It renders with OpenGL rather than wgpu (roughly half the memory), and fonts for CJK and other scripts are pulled from Windows on first use instead of being preloaded.
+- **Footprint.** About 100 MB with the window open (more when maximised: the GPU driver sizes its buffers to the window) and well under 1% CPU at a 1 s update rate. Most of that is the graphics driver loaded to draw the window. It renders with OpenGL rather than wgpu (wgpu used ~4× the memory, and its software-rendering path even more), fonts for CJK and other scripts are loaded on first use, and tabs drop their cached data when you leave them.
 - **GPU** figures come from the Windows `GPU Engine` performance counters (the busiest engine, like Task Manager).
 - **Per-process network throughput** is not shown: Windows only exposes it through ETW tracing. The Network tab shows each process's connections instead.
 

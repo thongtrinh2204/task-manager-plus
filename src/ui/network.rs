@@ -56,6 +56,13 @@ impl Default for View {
 }
 
 impl View {
+    /// Drop cached data when the tab is left; it reloads on the next visit.
+    pub fn release(&mut self) {
+        self.conns = Vec::new();
+        self.last = None;
+        self.selected = None;
+    }
+
     pub fn filter_pid(&mut self, pid: u32) {
         self.pid = Some(pid);
         self.kind = Kind::All;

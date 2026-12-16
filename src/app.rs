@@ -108,6 +108,8 @@ pub struct App {
     /// Started with --minimized: keep the window hidden until eframe has
     /// finished showing it (it makes new windows visible after the first frame).
     start_hidden_frames: u32,
+    /// Tab shown last frame, to release a tab's cached data when it's left.
+    prev_tab: Tab,
     /// Backdrop currently applied to the window (None until the window exists).
     applied_backdrop: Option<win::glass::Backdrop>,
     #[cfg(debug_assertions)]
@@ -129,6 +131,7 @@ impl App {
             saved_settings: settings,
             start_hidden_frames: if start_hidden { 30 } else { 0 },
             applied_backdrop: None,
+            prev_tab: Tab::Processes,
             snap: None,
             last_seq: 0,
             live: Live::default(),
@@ -548,6 +551,18 @@ impl eframe::App for App {
         theme::paint_glows(&ctx);
         if self.tab == Tab::Alerts {
             self.alerts_seen = self.shared.alert_log.lock().unwrap().len();
+        }
+        if self.tab != self.prev_tab {
+            match self.prev_tab {
+                Tab::Processes => self.processes.release(),
+                Tab::Services => self.services.release(),
+                Tab::Startup => self.startup.release(),
+                Tab::Network => self.network.release(),
+                Tab::FileLocks => self.locks.release(),
+                Tab::History => self.history.release(),
+                Tab::Performance | Tab::Alerts => {}
+            }
+            self.prev_tab = self.tab;
         }
 
         if let Some(s) = self.shared.latest()

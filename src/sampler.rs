@@ -287,6 +287,10 @@ fn sample_loop(shared: Arc<Shared>, ctx: egui::Context) {
     let mut history = history::Writer::open();
     let mut engine = alerts::Engine::default();
     let mut last_tooltip = Instant::now() - Duration::from_secs(60);
+    // While hidden, give resident pages back to Windows shortly after hiding
+    // and then once a minute (sampling slowly re-touches a little memory).
+    let mut hidden_since: Option<Instant> = None;
+    let mut last_trim: Option<Instant> = None;
     let mut seq = 0u64;
     let mut last = Instant::now();
     let logical = sys.cpus().len().max(1) as f32;
@@ -508,6 +512,21 @@ fn sample_loop(shared: Arc<Shared>, ctx: egui::Context) {
         }
         for id in shared.gadget_viewports.lock().unwrap().iter() {
             ctx.request_repaint_of(*id);
+        }
+
+        if visible {
+            hidden_since = None;
+            last_trim = None;
+        } else {
+            let since = *hidden_since.get_or_insert_with(Instant::now);
+            let due = match last_trim {
+                None => since.elapsed() >= Duration::from_secs(2),
+                Some(t) => t.elapsed() >= Duration::from_secs(60),
+            };
+            if due {
+                crate::win::process::trim_working_set();
+                last_trim = Some(Instant::now());
+            }
         }
     }
 }

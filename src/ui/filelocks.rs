@@ -18,6 +18,13 @@ pub struct View {
 }
 
 impl View {
+    /// Drop cached data when the tab is left; it reloads on the next visit.
+    pub fn release(&mut self) {
+        if !self.job.running() {
+            self.result = None;
+        }
+    }
+
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
     pub fn start_scan(&mut self, ctx: &egui::Context, path: PathBuf) {
         self.path = path.display().to_string();

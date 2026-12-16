@@ -71,6 +71,14 @@ impl Default for View {
 }
 
 impl View {
+    /// Drop cached data when the tab is left; it reloads on the next visit.
+    pub fn release(&mut self) {
+        self.recs = Vec::new();
+        self.procs = Vec::new();
+        self.loaded_at = None;
+        self.loaded_range = None;
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui, _cx: &mut Cx) {
         let ctx = ui.ctx().clone();
         if let Some((r, p)) = self.job.poll() {

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// (tab, setup code handled by the app on the step's first frame, file name)
-pub const STEPS: [(Tab, u8, &str); 12] = [
+pub const STEPS: [(Tab, u8, &str); 13] = [
     (Tab::Processes, 0, "Processes"),
     (Tab::Processes, 1, "Tree-DetailsGeneral"),
     (Tab::Processes, 2, "DetailsModules"),
@@ -22,6 +22,7 @@ pub const STEPS: [(Tab, u8, &str); 12] = [
     (Tab::FileLocks, 0, "FileLocks"),
     (Tab::History, 0, "History"),
     (Tab::Alerts, 0, "Alerts"),
+    (Tab::Processes, 0, "Processes-again"),
 ];
 const SETTLE: Duration = Duration::from_millis(3500);
 
@@ -70,6 +71,7 @@ impl SelfTest {
         }
         if !self.requested && self.started.elapsed() > SETTLE {
             self.requested = true;
+            eprintln!("step {:02} {file:<22} private {:>6.1} MB", self.step + 1, crate::win::process::private_bytes() as f64 / 1048576.0);
             let path = self.dir.join(format!("{:02}-{file}.bmp", self.step + 1));
             let saved = self.saved.clone();
             let ctx2 = ctx.clone();

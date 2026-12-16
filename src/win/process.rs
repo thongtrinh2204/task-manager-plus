@@ -293,18 +293,20 @@ mod tests {
             .spawn()
             .expect("spawn ping");
         let pid = child.id();
+        // Let the child finish starting before acting on it.
+        std::thread::sleep(std::time::Duration::from_millis(300));
 
         suspend(pid).expect("suspend");
         resume(pid).expect("resume");
 
         set_efficiency(pid, true).expect("efficiency on");
-        assert_eq!(efficiency(pid), Some(true));
-        assert_eq!(priority(pid), Some(Priority::Idle));
+        assert_eq!(efficiency(pid), Some(true), "efficiency mode should read back as on");
+        assert_eq!(priority(pid), Some(Priority::Idle), "efficiency mode sets idle priority");
         set_efficiency(pid, false).expect("efficiency off");
-        assert_eq!(efficiency(pid), Some(false));
+        assert_eq!(efficiency(pid), Some(false), "efficiency mode should read back as off");
 
         set_priority(pid, Priority::BelowNormal).expect("priority");
-        assert_eq!(priority(pid), Some(Priority::BelowNormal));
+        assert_eq!(priority(pid), Some(Priority::BelowNormal), "priority should read back");
 
         let dump = create_dump(pid, "PING.EXE").expect("dump");
         assert!(std::fs::metadata(&dump).map(|m| m.len() > 0).unwrap_or(false), "dump written");
@@ -312,5 +314,29 @@ mod tests {
         kill(pid).expect("kill");
         let _ = child.wait();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Hand this process's resident pages back to Windows. Used while the window
+/// is hidden in the tray: pages fault back in on demand, so it's safe, and the
+/// app's footprint in the Memory column drops to what is actually in use.
+pub fn trim_working_set() {
+    unsafe {
+        let _ = windows::Win32::System::ProcessStatus::EmptyWorkingSet(windows::Win32::System::Threading::GetCurrentProcess());
+    }
+}
+
+/// Private committed memory of this process, bytes (self-test diagnostics).
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
+pub fn private_bytes() -> u64 {
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
+    unsafe {
+        let mut c = PROCESS_MEMORY_COUNTERS_EX { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
+        let ok = GetProcessMemoryInfo(
+            windows::Win32::System::Threading::GetCurrentProcess(),
+            (&mut c as *mut PROCESS_MEMORY_COUNTERS_EX).cast::<PROCESS_MEMORY_COUNTERS>(),
+            c.cb,
+        );
+        if ok.is_ok() { c.PrivateUsage as u64 } else { 0 }
     }
 }

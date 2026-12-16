@@ -17,6 +17,13 @@ pub struct View {
 }
 
 impl View {
+    /// Drop cached data when the tab is left; it reloads on the next visit.
+    pub fn release(&mut self) {
+        self.list = Vec::new();
+        self.loaded = false;
+        self.selected = None;
+    }
+
     fn reload(&mut self, ctx: &egui::Context) {
         if !self.load.running() {
             self.load.spawn(ctx, startup::list);

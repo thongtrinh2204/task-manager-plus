@@ -167,6 +167,11 @@ fn section_of(p: &ProcInfo) -> Section {
 }
 
 impl View {
+    /// Drop cached data when the tab is left; it reloads on the next visit.
+    pub fn release(&mut self) {
+        self.details = None;
+    }
+
     pub fn reveal(&mut self, pid: u32) {
         self.selected = Some(Sel::Pid(pid));
         self.scroll_to = Some(pid);
