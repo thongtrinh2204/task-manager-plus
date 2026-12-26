@@ -13,6 +13,7 @@ use egui_extras::{Column, TableBuilder};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Col {
@@ -53,6 +54,8 @@ struct Group<'a> {
     label: String,
     exe: Option<&'a PathBuf>,
     procs: Vec<&'a ProcInfo>,
+    /// What the group is ordered by (see `Ranking`); the fields below are live.
+    rank: Usage,
     cpu: f32,
     mem: u64,
     read: f64,
@@ -114,6 +117,73 @@ pub struct View {
     dump: Job<Result<PathBuf, String>>,
     dumping: Option<String>,
     details: Option<Details>,
+    ranking: Ranking,
+    #[cfg(debug_assertions)]
+    churn: Churn,
+}
+
+/// How long the list keeps its order before usage is ranked again.
+const RERANK_EVERY: Duration = Duration::from_secs(3);
+
+/// The usage rows are ordered by: an average that only changes every few
+/// seconds. Displayed numbers stay live, but a momentary blip doesn't make the
+/// whole list jump, and rows hold still long enough to click.
+#[derive(Default)]
+struct Ranking {
+    usage: HashMap<u32, Usage>,
+    since: Option<Instant>,
+    seq: u64,
+    sum: HashMap<u32, Usage>,
+    samples: u32,
+}
+
+impl Ranking {
+    fn update(&mut self, snap: &crate::sampler::Snapshot) {
+        if snap.seq == self.seq {
+            return;
+        }
+        self.seq = snap.seq;
+        self.samples += 1;
+        for p in &snap.procs {
+            self.sum.entry(p.pid).or_insert(Usage { pid: p.pid, ..Default::default() }).add(&Usage::of(p));
+        }
+        // The first sample ranks immediately; after that, once per period.
+        if self.since.is_none_or(|t| t.elapsed() >= RERANK_EVERY) {
+            let n = self.samples;
+            self.usage = self.sum.drain().map(|(pid, u)| (pid, u.divided(n))).collect();
+            self.samples = 0;
+            self.since = Some(Instant::now());
+        }
+    }
+
+    /// Ranked usage, or the live value for a process that has only just started.
+    fn of(&self, p: &ProcInfo) -> Usage {
+        self.usage.get(&p.pid).copied().unwrap_or_else(|| Usage::of(p))
+    }
+}
+
+/// Self-test: how often the first screenful of rows changes order.
+#[cfg(debug_assertions)]
+#[derive(Default)]
+struct Churn {
+    seq: u64,
+    order: Vec<String>,
+    /// (redraws, rows that moved) with no new data: must stay at zero.
+    redraws: (u32, usize),
+    /// (samples, rows that moved) when fresh data arrived.
+    samples: (u32, usize),
+}
+
+#[cfg(debug_assertions)]
+impl Churn {
+    fn record(&mut self, seq: u64, order: Vec<String>) {
+        let moved = self.order.iter().zip(&order).filter(|(a, b)| a != b).count();
+        if !self.order.is_empty() {
+            let c = if seq == self.seq { &mut self.redraws } else { &mut self.samples };
+            *c = (c.0 + 1, c.1 + moved);
+        }
+        (self.seq, self.order) = (seq, order);
+    }
 }
 
 impl Default for View {
@@ -133,6 +203,9 @@ impl Default for View {
             dump: Job::default(),
             dumping: None,
             details: None,
+            ranking: Ranking::default(),
+            #[cfg(debug_assertions)]
+            churn: Churn::default(),
         }
     }
 }
@@ -149,6 +222,60 @@ const CRITICAL: [&str; 9] = [
     "svchost.exe",
     "dwm.exe",
 ];
+
+/// The sortable columns of a row, for one process or a whole group.
+#[derive(Clone, Copy, Default)]
+struct Usage {
+    pid: u32,
+    cpu: f32,
+    mem: u64,
+    read: f64,
+    write: f64,
+    gpu: f32,
+}
+
+impl Usage {
+    fn of(p: &ProcInfo) -> Self {
+        Self { pid: p.pid, cpu: p.cpu, mem: p.mem, read: p.disk_r, write: p.disk_w, gpu: p.gpu }
+    }
+
+    fn add(&mut self, o: &Usage) {
+        self.cpu += o.cpu;
+        self.mem += o.mem;
+        self.read += o.read;
+        self.write += o.write;
+        self.gpu += o.gpu;
+    }
+
+    fn divided(self, n: u32) -> Self {
+        let n = n.max(1);
+        Self {
+            pid: self.pid,
+            cpu: self.cpu / n as f32,
+            mem: self.mem / n as u64,
+            read: self.read / n as f64,
+            write: self.write / n as f64,
+            gpu: self.gpu / n as f32,
+        }
+    }
+}
+
+/// Round a percentage the way `theme::pct` displays it.
+fn shown_pct(p: f32) -> f32 {
+    if p < 10.0 { (p * 10.0).round() / 10.0 } else { p.round() }
+}
+
+/// Plain-language names for kernel-created processes that have no executable
+/// to read a description from.
+fn known_name(name: &str) -> Option<&'static str> {
+    Some(match name.to_lowercase().as_str() {
+        "vmmemwsl" => "WSL virtual machine",
+        "vmmem" => "Virtual machine memory",
+        "system" => "Windows kernel",
+        "memory compression" => "Compressed memory",
+        _ => return None,
+    })
+}
 
 fn is_windows_path(p: &std::path::Path) -> bool {
     let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()).to_lowercase();
@@ -177,30 +304,46 @@ impl View {
         self.scroll_to = Some(pid);
     }
 
-    fn cmp_proc(&self, a: &ProcInfo, b: &ProcInfo, la: &str, lb: &str) -> Ordering {
+    /// Compare by the sorted column, at the precision shown on screen: rows that
+    /// both read "0%" are tied rather than swapping over an invisible difference.
+    fn cmp_usage(&self, a: &Usage, b: &Usage) -> Ordering {
         let o = match self.sort {
-            Col::Name => la.to_lowercase().cmp(&lb.to_lowercase()),
+            Col::Name => Ordering::Equal, // the tie-break below is by name
             Col::Pid => a.pid.cmp(&b.pid),
-            Col::Cpu => a.cpu.total_cmp(&b.cpu),
-            Col::Mem => a.mem.cmp(&b.mem),
-            Col::Read => a.disk_r.total_cmp(&b.disk_r),
-            Col::Write => a.disk_w.total_cmp(&b.disk_w),
-            Col::Gpu => a.gpu.total_cmp(&b.gpu),
+            Col::Cpu => shown_pct(a.cpu).total_cmp(&shown_pct(b.cpu)),
+            Col::Mem => (a.mem >> 20).cmp(&(b.mem >> 20)),
+            Col::Read => (a.read as u64 >> 10).cmp(&(b.read as u64 >> 10)),
+            Col::Write => (a.write as u64 >> 10).cmp(&(b.write as u64 >> 10)),
+            Col::Gpu => shown_pct(a.gpu).total_cmp(&shown_pct(b.gpu)),
         };
         if self.desc { o.reverse() } else { o }
     }
 
+    /// Ties always fall back to name, then PID. The rows come out of hash maps in
+    /// a different order on every redraw, so without a total order they flicker.
+    fn by_name(&self, a: (&str, u32), b: (&str, u32)) -> Ordering {
+        let names = a.0.to_lowercase().cmp(&b.0.to_lowercase());
+        let names = if self.sort == Col::Name && self.desc { names.reverse() } else { names };
+        names.then(a.1.cmp(&b.1))
+    }
+
+    fn cmp_proc(&self, a: &ProcInfo, b: &ProcInfo) -> Ordering {
+        self.cmp_usage(&self.ranking.of(a), &self.ranking.of(b))
+            .then_with(|| self.by_name((&a.name, a.pid), (&b.name, b.pid)))
+    }
+
     fn cmp_group(&self, a: &Group, b: &Group) -> Ordering {
-        let o = match self.sort {
-            Col::Name => a.label.to_lowercase().cmp(&b.label.to_lowercase()),
-            Col::Pid => a.procs[0].pid.cmp(&b.procs[0].pid),
-            Col::Cpu => a.cpu.total_cmp(&b.cpu),
-            Col::Mem => a.mem.cmp(&b.mem),
-            Col::Read => a.read.total_cmp(&b.read),
-            Col::Write => a.write.total_cmp(&b.write),
-            Col::Gpu => a.gpu.total_cmp(&b.gpu),
-        };
-        if self.desc { o.reverse() } else { o }
+        self.cmp_usage(&a.rank, &b.rank).then_with(|| self.by_name((&a.label, a.rank.pid), (&b.label, b.rank.pid)))
+    }
+
+    /// Ranked usage of a group. Its lowest PID stands for it, whatever order
+    /// its processes are in.
+    fn rank_group(&self, procs: &[&ProcInfo]) -> Usage {
+        let mut total = Usage { pid: procs.iter().map(|p| p.pid).min().unwrap_or(0), ..Default::default() };
+        for p in procs {
+            total.add(&self.ranking.of(p));
+        }
+        total
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, cx: &mut Cx) {
@@ -216,6 +359,7 @@ impl View {
         let snap = cx.snap.clone();
         let query = cx.search.trim().to_lowercase();
         let egui_ctx = ui.ctx().clone();
+        self.ranking.update(&snap);
         self.suspended.retain(|pid| snap.proc(*pid).is_some());
         if let Some(r) = self.dump.poll() {
             let name = self.dumping.take().unwrap_or_default();
@@ -278,7 +422,7 @@ impl View {
             let name = procs[0].name.clone();
             let label = match desc {
                 Some(d) if !d.is_empty() => d,
-                _ => name.trim_end_matches(".exe").to_string(),
+                _ => known_name(&name).unwrap_or(name.trim_end_matches(".exe")).to_string(),
             };
             if !query.is_empty() {
                 let hit_group = label.to_lowercase().contains(&query) || key.contains(&query);
@@ -293,11 +437,12 @@ impl View {
                     }
                 }
             }
-            procs.sort_by(|a, b| self.cmp_proc(a, b, &a.name, &b.name));
+            procs.sort_by(|a, b| self.cmp_proc(a, b));
             let g = Group {
                 key: format!("{sec:?}/{key}"),
                 label,
                 exe,
+                rank: self.rank_group(&procs),
                 cpu: procs.iter().map(|p| p.cpu).sum(),
                 mem: procs.iter().map(|p| p.mem).sum(),
                 read: procs.iter().map(|p| p.disk_r).sum(),
@@ -311,13 +456,24 @@ impl View {
         let mut groups: Vec<Group> = Vec::new();
         let mut rows: Vec<Row> = Vec::new();
         let tree = self.mode == Mode::Tree;
-        for sec in [Section::Apps, Section::Background, Section::Windows] {
-            let Some(mut gs) = sections.remove(&sec) else { continue };
+        // Sections only make sense in name order. Sorted by usage, the question is
+        // "what is using it?", so everything goes in one list, heaviest first.
+        let blocks: Vec<(Option<Section>, Vec<Group>)> = if self.sort == Col::Name {
+            [Section::Apps, Section::Background, Section::Windows]
+                .into_iter()
+                .filter_map(|sec| sections.remove(&sec).map(|gs| (Some(sec), gs)))
+                .collect()
+        } else {
+            vec![(None, sections.into_values().flatten().collect())]
+        };
+        for (sec, mut gs) in blocks {
             gs.sort_by(|a, b| self.cmp_group(a, b));
-            let count: usize = gs.iter().map(|g| g.procs.len()).sum();
-            rows.push(Row::Section(sec, count));
-            if self.collapsed_sections.contains(&sec) {
-                continue;
+            if let Some(sec) = sec {
+                let count: usize = gs.iter().map(|g| g.procs.len()).sum();
+                rows.push(Row::Section(sec, count));
+                if self.collapsed_sections.contains(&sec) {
+                    continue;
+                }
             }
             for g in gs {
                 let gi = groups.len();
@@ -339,6 +495,20 @@ impl View {
         if self.mode == Mode::Tree {
             rows = self.tree_rows(&snap.procs, &query, cx);
         }
+
+        #[cfg(debug_assertions)]
+        self.churn.record(
+            snap.seq,
+            rows.iter()
+                .take(25)
+                .map(|r| match r {
+                    Row::Section(s, _) => s.label().to_string(),
+                    Row::Group(g) => groups[*g].key.clone(),
+                    Row::Child(g, c) => groups[*g].procs[*c].pid.to_string(),
+                    Row::Tree(pid, _, _) => pid.to_string(),
+                })
+                .collect(),
+        );
 
         // ---- toolbar
         let mut actions: Vec<Action> = Vec::new();
@@ -1028,7 +1198,7 @@ impl View {
             }
             keep
         });
-        let sort = |v: &mut Vec<&ProcInfo>| v.sort_by(|a, b| self.cmp_proc(a, b, &a.name, &b.name));
+        let sort = |v: &mut Vec<&ProcInfo>| v.sort_by(|a, b| self.cmp_proc(a, b));
         sort(&mut roots);
         for v in children.values_mut() {
             sort(v);
@@ -1064,8 +1234,31 @@ impl View {
 
 #[cfg(debug_assertions)]
 impl View {
-    /// Self-test: 1 = tree + explorer.exe details, 2..4 = own process details sub-tabs.
+    pub fn selftest_churn(&self) -> String {
+        let ((r, rm), (s, sm)) = (self.churn.redraws, self.churn.samples);
+        format!(
+            "of the top 25 rows, {:.1} move per redraw ({r} redraws) and {:.1} per new sample ({s} samples)",
+            rm as f32 / r.max(1) as f32,
+            sm as f32 / s.max(1) as f32
+        )
+    }
+
+    /// Self-test: 1 = tree + explorer.exe details, 2..4 = own process details sub-tabs,
+    /// 5 = grouped, sorted by CPU (and print the totals to compare with Windows).
     pub fn selftest_setup(&mut self, ctx: &egui::Context, snap: &crate::sampler::Snapshot, step: u8) {
+        if step == 5 {
+            self.churn = Churn::default();
+            (self.mode, self.sort, self.desc, self.details) = (Mode::Grouped, Col::Cpu, true, None);
+            let mut v: Vec<&ProcInfo> = snap.procs.iter().collect();
+            v.sort_by(|a, b| b.mem.cmp(&a.mem));
+            let zero = v.iter().filter(|p| p.mem == 0).count();
+            let sum: f32 = v.iter().map(|p| p.cpu).sum();
+            eprintln!("header cpu {:.1}% / sum of processes {sum:.1}% / {} processes, {zero} with 0 bytes", snap.cpu, v.len());
+            for p in v.iter().take(4) {
+                eprintln!("  {:<22} pid {:<6} cpu {:>5.1}% mem {:>6} MB", p.name, p.pid, p.cpu, p.mem >> 20);
+            }
+            return;
+        }
         self.mode = Mode::Tree;
         self.show_hw = false;
         let target = if step == 1 {
@@ -1079,5 +1272,67 @@ impl View {
             self.details = Some(d);
             self.reveal(p.pid);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn proc(pid: u32, name: &str, cpu: f32) -> ProcInfo {
+        ProcInfo {
+            pid,
+            ppid: None,
+            name: name.into(),
+            exe: None,
+            cmd: String::new(),
+            cpu,
+            mem: 0,
+            vmem: 0,
+            disk_r: 0.0,
+            disk_w: 0.0,
+            gpu: 0.0,
+            gpu_mem: 0,
+            has_window: false,
+            start_time: 0,
+            run_time: 0,
+            status: String::new(),
+            eco: false,
+        }
+    }
+
+    /// Whatever order rows arrive in, they must be listed in the same order.
+    #[test]
+    fn order_does_not_depend_on_input_order() {
+        let procs = [
+            proc(40, "idle.exe", 0.0),
+            proc(30, "Idle.exe", 0.02), // also displayed as 0%
+            proc(20, "another.exe", 0.0),
+            proc(10, "busy.exe", 40.0),
+            proc(50, "idle.exe", 0.0),
+        ];
+        for sort in [Col::Name, Col::Pid, Col::Cpu, Col::Mem, Col::Read, Col::Write, Col::Gpu] {
+            for desc in [false, true] {
+                let view = View { sort, desc, ..Default::default() };
+                let sorted = |rotate: usize, flip: bool| -> Vec<u32> {
+                    let mut v: Vec<&ProcInfo> = procs.iter().collect();
+                    v.rotate_left(rotate);
+                    if flip {
+                        v.reverse();
+                    }
+                    v.sort_by(|a, b| view.cmp_proc(a, b));
+                    v.iter().map(|p| p.pid).collect()
+                };
+                let want = sorted(0, false);
+                for r in 0..procs.len() {
+                    assert_eq!(sorted(r, false), want);
+                    assert_eq!(sorted(r, true), want);
+                }
+            }
+        }
+        let by_cpu = View { sort: Col::Cpu, desc: true, ..Default::default() };
+        let mut v: Vec<&ProcInfo> = procs.iter().collect();
+        v.sort_by(|a, b| by_cpu.cmp_proc(a, b));
+        assert_eq!(v.iter().map(|p| p.pid).collect::<Vec<_>>(), [10, 20, 30, 40, 50], "heaviest first, ties by name then PID");
     }
 }

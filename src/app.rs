@@ -583,6 +583,9 @@ impl eframe::App for App {
             && let crate::selftest::Step::Show(tab, setup, first) = t.tick(&ctx)
         {
             self.tab = tab;
+            if setup == 5 && t.finishing() {
+                eprintln!("{}", self.processes.selftest_churn());
+            }
             if first && tab == Tab::FileLocks {
                 // Our own history file is held open by the sampler: a guaranteed hit.
                 self.locks.start_scan(&ctx, crate::history::path());

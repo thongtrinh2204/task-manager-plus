@@ -262,11 +262,10 @@ fn sig_loop(rx: Receiver<PathBuf>, shared: Arc<Shared>, ctx: egui::Context) {
     }
 }
 
+/// What sysinfo is still used for per process. CPU, memory and I/O come from
+/// `win::procstat`, which also covers processes we aren't allowed to open.
 fn proc_kind() -> ProcessRefreshKind {
     ProcessRefreshKind::nothing()
-        .with_cpu()
-        .with_memory()
-        .with_disk_usage()
         .with_exe(UpdateKind::OnlyIfNotSet)
         .with_cmd(UpdateKind::OnlyIfNotSet)
         .with_gpu_usage()
@@ -293,7 +292,8 @@ fn sample_loop(shared: Arc<Shared>, ctx: egui::Context) {
     let mut last_trim: Option<Instant> = None;
     let mut seq = 0u64;
     let mut last = Instant::now();
-    let logical = sys.cpus().len().max(1) as f32;
+    let mut stats = crate::win::procstat::Reader::new(sys.cpus().len());
+    stats.sample(); // baseline, so the first tick already has rates
 
     loop {
         // The first tick only needs a short CPU delta, so the UI fills in quickly.
@@ -332,35 +332,33 @@ fn sample_loop(shared: Arc<Shared>, ctx: egui::Context) {
         let visible = shared.visible.load(Ordering::Relaxed);
         // Window ownership and efficiency mode only matter for the on-screen table.
         let windows = if visible { pids_with_windows() } else { HashSet::new() };
-        let procs: Vec<ProcInfo> = sys
-            .processes()
-            .values()
-            .filter(|p| p.thread_kind().is_none())
-            .map(|p| {
-                let du = p.disk_usage();
-                let pid = p.pid().as_u32();
+        // Windows' own list is the source of truth for which processes exist and
+        // what they use; sysinfo adds paths, command lines and GPU where it can.
+        let now_unix = history::now_unix().max(0) as u64;
+        let procs: Vec<ProcInfo> = stats
+            .sample()
+            .into_iter()
+            .map(|(pid, st)| {
+                let p = sys.process(sysinfo::Pid::from_u32(pid));
                 ProcInfo {
                     pid,
-                    ppid: p.parent().map(|x| x.as_u32()),
-                    name: p.name().to_string_lossy().to_string(),
-                    exe: p.exe().map(|e| e.to_path_buf()),
+                    ppid: (st.ppid != 0).then_some(st.ppid),
+                    name: if st.name.is_empty() { format!("PID {pid}") } else { st.name },
+                    exe: p.and_then(|p| p.exe()).map(|e| e.to_path_buf()),
                     cmd: p
-                        .cmd()
-                        .iter()
-                        .map(|s| s.to_string_lossy())
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                    cpu: p.cpu_usage() / logical,
-                    mem: p.memory(),
-                    vmem: p.virtual_memory(),
-                    disk_r: du.read_bytes as f64 / elapsed,
-                    disk_w: du.written_bytes as f64 / elapsed,
-                    gpu: p.gpu_usage().unwrap_or(0.0),
-                    gpu_mem: p.gpu_memory().unwrap_or(0),
+                        .map(|p| p.cmd().iter().map(|s| s.to_string_lossy()).collect::<Vec<_>>().join(" "))
+                        .unwrap_or_default(),
+                    cpu: st.cpu,
+                    mem: st.mem,
+                    vmem: st.vmem,
+                    disk_r: st.read_bps,
+                    disk_w: st.write_bps,
+                    gpu: p.and_then(|p| p.gpu_usage()).unwrap_or(0.0),
+                    gpu_mem: p.and_then(|p| p.gpu_memory()).unwrap_or(0),
                     has_window: windows.contains(&pid),
-                    start_time: p.start_time(),
-                    run_time: p.run_time(),
-                    status: p.status().to_string(),
+                    start_time: st.start_time,
+                    run_time: if st.start_time > 0 { now_unix.saturating_sub(st.start_time) } else { 0 },
+                    status: p.map(|p| p.status().to_string()).unwrap_or_default(),
                     eco: visible && crate::win::process::efficiency(pid).unwrap_or(false),
                 }
             })

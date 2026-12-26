@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// (tab, setup code handled by the app on the step's first frame, file name)
-pub const STEPS: [(Tab, u8, &str); 13] = [
+const STEPS: [(Tab, u8, &str); 14] = [
     (Tab::Processes, 0, "Processes"),
     (Tab::Processes, 1, "Tree-DetailsGeneral"),
     (Tab::Processes, 2, "DetailsModules"),
@@ -23,16 +23,20 @@ pub const STEPS: [(Tab, u8, &str); 13] = [
     (Tab::History, 0, "History"),
     (Tab::Alerts, 0, "Alerts"),
     (Tab::Processes, 0, "Processes-again"),
+    (Tab::Processes, 5, "SortedByCpu"),
 ];
 const SETTLE: Duration = Duration::from_millis(3500);
 
 pub struct SelfTest {
+    /// All steps, or just those named in `TMPLUS_SELFTEST_ONLY` (comma-separated).
+    steps: Vec<(Tab, u8, &'static str)>,
     dir: PathBuf,
     step: usize,
     started: Instant,
     requested: bool,
     saved: Arc<AtomicBool>,
     ticked: bool,
+    reported: bool,
 }
 
 pub enum Step {
@@ -45,7 +49,14 @@ impl SelfTest {
     pub fn from_env() -> Option<Self> {
         let dir = PathBuf::from(std::env::var_os("TMPLUS_SELFTEST")?);
         std::fs::create_dir_all(&dir).ok()?;
-        Some(Self { dir, step: 0, started: Instant::now(), requested: false, saved: Arc::new(AtomicBool::new(false)), ticked: false })
+        let only = std::env::var("TMPLUS_SELFTEST_ONLY").unwrap_or_default();
+        let steps = STEPS.into_iter().filter(|(_, _, n)| only.is_empty() || only.split(',').any(|o| o == *n)).collect();
+        Some(Self { steps, dir, step: 0, started: Instant::now(), requested: false, saved: Arc::new(AtomicBool::new(false)), ticked: false, reported: false })
+    }
+
+    /// The current step just asked for its screenshot.
+    pub fn finishing(&mut self) -> bool {
+        self.requested && !std::mem::replace(&mut self.reported, true)
     }
 
     /// Returns the tab to show; `true` the first frame of a new step.
@@ -55,21 +66,21 @@ impl SelfTest {
             self.ticked = true;
             self.started = Instant::now();
         }
-        if self.step >= STEPS.len() {
+        if self.step >= self.steps.len() {
             // Not a window close: that would just hide to the tray.
             crate::win::tray::exit_app();
         }
-        let (tab, setup, file) = STEPS[self.step];
+        let (tab, setup, file) = self.steps[self.step];
         if self.saved.swap(false, Ordering::SeqCst) {
             self.step += 1;
             self.started = Instant::now();
             self.requested = false;
-            return match STEPS.get(self.step) {
+            return match self.steps.get(self.step) {
                 Some((t, s, _)) => Step::Show(*t, *s, true),
                 None => Step::Wait,
             };
         }
-        if !self.requested && self.started.elapsed() > SETTLE {
+        if !self.requested && self.started.elapsed() > if setup == 5 { SETTLE * 4 } else { SETTLE } {
             self.requested = true;
             eprintln!("step {:02} {file:<22} private {:>6.1} MB", self.step + 1, crate::win::process::private_bytes() as f64 / 1048576.0);
             let path = self.dir.join(format!("{:02}-{file}.bmp", self.step + 1));

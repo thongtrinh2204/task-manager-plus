@@ -40,6 +40,8 @@ The icon and version info are embedded at build time, which needs a resource com
 
 ## Notes
 
+- **Every process is measured, without admin rights**: CPU, memory and I/O come from one system-wide query, so protected processes such as WSL's virtual machine (`vmmemWSL`), Memory Compression and Defender are included. WSL's disk use can't be attributed to it; Windows itself reports none.
+- **Sorting.** By name, processes are grouped into Apps / Background / Windows. By any other column they form one list, re-ranked every 3 seconds from average usage so rows don't jump around; the numbers themselves stay live.
 - **Administrator rights.** Without elevation you can see everything but cannot control services, other users' or system processes, or machine-wide (HKLM) startup entries. Use *Run as administrator* in the header.
 - **Data** lives in `%LOCALAPPDATA%\TaskManagerPlus`: `history.bin` (system metrics every 10 s, ~2.5 MB/week), `processes.bin` (top processes per record), `alerts.log`, `settings.ini`, and `Dumps\`. History older than 7 days is pruned on start.
 - **Command line:** `--minimized` starts hidden in the tray (used by *Start with Windows*).

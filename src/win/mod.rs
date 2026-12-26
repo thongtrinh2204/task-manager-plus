@@ -6,6 +6,7 @@ pub mod glass;
 pub mod inspect;
 pub mod netconn;
 pub mod process;
+pub mod procstat;
 pub mod services;
 pub mod startup;
 pub mod tray;
