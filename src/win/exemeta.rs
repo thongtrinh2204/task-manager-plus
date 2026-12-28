@@ -29,16 +29,27 @@ pub fn load(path: &Path) -> ExeMeta {
     ExeMeta { description, company, icon: small_icon(path) }
 }
 
+/// FileDescription and CompanyName.
 pub fn version_strings(path: &Path) -> (Option<String>, Option<String>) {
+    let [description, company] = version_info(path, ["FileDescription", "CompanyName"]);
+    (description, company)
+}
+
+pub fn file_version(path: &Path) -> Option<String> {
+    let [version] = version_info(path, ["FileVersion"]);
+    version
+}
+
+fn version_info<const N: usize>(path: &Path, keys: [&str; N]) -> [Option<String>; N] {
     let p = wide(&path.to_string_lossy());
     unsafe {
         let size = GetFileVersionInfoSizeW(PCWSTR(p.as_ptr()), None);
         if size == 0 {
-            return (None, None);
+            return [const { None }; N];
         }
         let mut buf = vec![0u8; size as usize];
         if GetFileVersionInfoW(PCWSTR(p.as_ptr()), None, size, buf.as_mut_ptr().cast()).is_err() {
-            return (None, None);
+            return [const { None }; N];
         }
         // Find the first language/codepage pair.
         let mut ptr = std::ptr::null_mut();
@@ -64,7 +75,7 @@ pub fn version_strings(path: &Path) -> (Option<String>, Option<String>) {
                 None
             }
         };
-        (get("FileDescription"), get("CompanyName"))
+        keys.map(get)
     }
 }
 

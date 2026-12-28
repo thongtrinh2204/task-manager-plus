@@ -21,7 +21,7 @@ A fast, informative task manager for Windows, written in Rust (egui + sysinfo + 
 
 **Desktop gadgets.** Small glass widgets for the desktop: an Overview (CPU, memory, GPU, disk and network bars), ring gauges for CPU, memory and GPU, and network/disk speeds with sparklines. Turn them on from *Settings › Desktop gadgets* or the tray menu; drag to move (positions are remembered), right-click for *Stay on top*, close, or open Task Manager+. They keep updating while the main window is in the tray.
 
-**Runs in the background.** Closing the window keeps Task Manager+ in the notification area, so history and alerts keep working; exit from the tray icon's menu. *Settings › Start with Windows* launches it hidden at sign-in. Only one instance runs at a time: launching it again brings the existing window back.
+**Runs in the background.** Closing the window keeps Task Manager+ in the notification area, so history and alerts keep working; exit from the tray icon's menu. *Settings › Start with Windows* launches it hidden at sign-in, and after an update the new version takes that over the first time you run it. Only one instance runs at a time: launching it again brings the existing window back.
 
 The header cards (CPU, Memory, Disk, Network, GPU) are always visible; click one to open it in Performance. The *System info* panel lists the machine's CPU, memory, GPU, disks, network adapters and board.
 

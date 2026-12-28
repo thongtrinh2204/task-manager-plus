@@ -30,6 +30,8 @@ fn main() -> eframe::Result {
         }
     };
 
+    win::startup::refresh_autostart();
+
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title(win::tray::APP_TITLE)

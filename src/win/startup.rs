@@ -195,9 +195,45 @@ pub fn exe_from_command(cmd: &str) -> Option<PathBuf> {
 const AUTOSTART_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const AUTOSTART_NAME: &str = "Task Manager+";
 
+fn command_for(exe: &Path) -> String {
+    format!("\"{}\" --minimized", exe.display())
+}
+
 fn autostart_command() -> Option<String> {
-    let exe = std::env::current_exe().ok()?;
-    Some(format!("\"{}\" --minimized", exe.display()))
+    Some(command_for(&std::env::current_exe().ok()?))
+}
+
+/// Every release has its own file name, so after an update the entry would keep
+/// starting the old version. Call at launch: a newer version takes the entry over.
+pub fn refresh_autostart() {
+    // Development and test copies must never end up in the user's startup.
+    if cfg!(debug_assertions) || std::env::var_os("TMPLUS_DATA_DIR").is_some() {
+        return;
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Ok(key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(AUTOSTART_KEY, KEY_READ | KEY_SET_VALUE)
+    {
+        take_over(&key, &exe, env!("CARGO_PKG_VERSION"));
+    }
+}
+
+/// Point an existing entry at `exe` if it starts an older version or a file that is
+/// gone. Never adds an entry, and leaves alone whether Windows has it disabled.
+fn take_over(key: &RegKey, exe: &Path, version: &str) -> bool {
+    let Ok(command) = key.get_value::<String, _>(AUTOSTART_NAME) else { return false };
+    let Some(registered) = exe_from_command(&command) else { return false };
+    let outdated = match registered.try_exists() {
+        Ok(false) => true,
+        Ok(true) => super::exemeta::file_version(&registered).is_some_and(|v| parse_version(&v) < parse_version(version)),
+        Err(_) => false,
+    };
+    outdated && key.set_value(AUTOSTART_NAME, &command_for(exe)).is_ok()
+}
+
+/// The leading numbers: "10.0.26100.1 (WinBuild…)" is [10, 0, 26100, 1].
+fn parse_version(v: &str) -> Vec<u32> {
+    let end = v.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(v.len());
+    v[..end].split('.').map_while(|n| n.parse().ok()).collect()
 }
 
 /// Whether this executable is registered to start (minimized) at sign-in.
@@ -227,5 +263,43 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.to_string()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn newer_versions_take_over_the_startup_entry() {
+        // A scratch key, not the real Run key.
+        let path = format!(r"Software\TaskManagerPlusTest-{}", std::process::id());
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let (key, _) = hkcu.create_subkey(&path).unwrap();
+        let entry = || key.get_value::<String, _>(AUTOSTART_NAME).ok();
+        let me = Path::new(r"C:\new folder\tm.exe");
+        let mine = r#""C:\new folder\tm.exe" --minimized"#;
+
+        let none = (take_over(&key, me, "9999.0.0"), entry());
+        // Any installed program with a version stands in for the registered copy (10.x).
+        let other = command_for(&PathBuf::from(std::env::var("WINDIR").unwrap()).join(r"System32\notepad.exe"));
+        key.set_value(AUTOSTART_NAME, &other).unwrap();
+        let older = (take_over(&key, me, "0.3.0"), entry());
+        let newer = (take_over(&key, me, "9999.0.0"), entry());
+        key.set_value(AUTOSTART_NAME, &command_for(Path::new(r"C:\tmplus-no-such\old.exe"))).unwrap();
+        let gone = (take_over(&key, me, "0.3.0"), entry());
+        hkcu.delete_subkey_all(&path).unwrap();
+
+        assert_eq!(none, (false, None), "must not turn autostart on");
+        assert_eq!(older, (false, Some(other)), "an older copy must not replace a newer one");
+        assert_eq!(newer, (true, Some(mine.into())));
+        assert_eq!(gone, (true, Some(mine.into())));
+    }
+
+    #[test]
+    fn versions_compare_as_numbers() {
+        let v = parse_version;
+        assert!(v("0.3.0") < v("0.10.0") && v("0.3.0") < v("0.3.1") && v("0.9.9") < v("1.0.0"));
+        assert_eq!(v("10.0.26100.1 (WinBuild.160101.0800)"), [10, 0, 26100, 1]);
     }
 }
