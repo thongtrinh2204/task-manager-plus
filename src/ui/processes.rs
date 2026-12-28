@@ -347,6 +347,7 @@ impl View {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, cx: &mut Cx) {
+        super::rows_take_clicks(ui);
         if self.show_hw {
             egui::Panel::right("hw-panel")
                 .resizable(true)
@@ -1278,6 +1279,7 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sampler::Snapshot;
 
     fn proc(pid: u32, name: &str, cpu: f32) -> ProcInfo {
         ProcInfo {
@@ -1334,5 +1336,15 @@ mod tests {
         let mut v: Vec<&ProcInfo> = procs.iter().collect();
         v.sort_by(|a, b| by_cpu.cmp_proc(a, b));
         assert_eq!(v.iter().map(|p| p.pid).collect::<Vec<_>>(), [10, 20, 30, 40, 50], "heaviest first, ties by name then PID");
+    }
+
+    #[test]
+    fn clicking_a_name_selects_the_process() {
+        use crate::ui::testing::Screen;
+        let snap = Snapshot { procs: vec![proc(42, "demo.exe", 1.0)], ..Default::default() };
+        let mut s = Screen::new(View::default(), snap, View::ui);
+        assert!(s.view.selected.is_none());
+        s.click("demo", egui::PointerButton::Primary, 1);
+        assert!(s.view.selected.is_some());
     }
 }

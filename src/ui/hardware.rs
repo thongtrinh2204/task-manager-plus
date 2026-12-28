@@ -35,6 +35,7 @@ fn sub(ui: &mut egui::Ui, text: impl Into<String>) {
 }
 
 pub fn ui(ui: &mut egui::Ui, cx: &mut Cx) {
+    ui.style_mut().interaction.selectable_labels = true;
     let s = cx.snap;
     let Some(hw) = cx.shared.hardware.get() else {
         ui.spinner();

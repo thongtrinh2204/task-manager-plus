@@ -12,6 +12,7 @@ A fast, informative task manager for Windows, written in Rust (egui + sysinfo + 
 | **Services** | All Win32 services: status, startup type, PID, account and description. Start / stop / restart and change startup type (Automatic, delayed, Manual, Disabled). |
 | **Startup** | Run-key and Startup-folder entries with publisher and icon. Enable/disable uses the same `StartupApproved` switch as Windows Settings, so it is fully reversible. |
 | **Network** | Every TCP/UDP (v4/v6) endpoint with its owning process: filter by established / listening, hide loopback, search by address or port, end the owning process. |
+| **Storage** | Scan a drive or folder to see what fills it: **browse** folders largest first, or list the **largest folders** and **largest files** from anywhere in the scan. Filter by name, open in File Explorer, or check what is using an item. About 10 seconds for a million files on an SSD. |
 | **File locks** | Drop a file or folder (or paste a path) to see which processes hold it open, via the Restart Manager API. |
 | **History** | Up to 7 days of CPU, memory, disk, network and GPU history. Hover any moment to see **which processes were responsible**, and a table lists the heaviest processes over the range. |
 | **Alerts** | Rules for a process hogging the CPU (sustained), a process using too much memory, a **possible memory leak** (steady growth over a window), system memory nearly full, and low disk space. Windows notifications, an alert log, exclusions, and optional automatic actions (lower priority / efficiency mode). |
@@ -42,6 +43,7 @@ The icon and version info are embedded at build time, which needs a resource com
 
 - **Every process is measured, without admin rights**: CPU, memory and I/O come from one system-wide query, so protected processes such as WSL's virtual machine (`vmmemWSL`), Memory Compression and Defender are included. WSL's disk use can't be attributed to it; Windows itself reports none.
 - **Sorting.** By name, processes are grouped into Apps / Background / Windows. By any other column they form one list, re-ranked every 3 seconds from average usage so rows don't jump around; the numbers themselves stay live.
+- **Storage sizes are size on disk**, not file length, so sparse disk images, compressed files and cloud-only files count for what they really occupy. Files with several names (hard links) are counted once, and junctions and symbolic links are not followed. Items under 1 MB are summed up rather than listed. Folders Windows won't let you read are reported; running as administrator reads most of them.
 - **Administrator rights.** Without elevation you can see everything but cannot control services, other users' or system processes, or machine-wide (HKLM) startup entries. Use *Run as administrator* in the header.
 - **Data** lives in `%LOCALAPPDATA%\TaskManagerPlus`: `history.bin` (system metrics every 10 s, ~2.5 MB/week), `processes.bin` (top processes per record), `alerts.log`, `settings.ini`, and `Dumps\`. History older than 7 days is pruned on start.
 - **Command line:** `--minimized` starts hidden in the tray (used by *Start with Windows*).
@@ -59,7 +61,7 @@ cargo test
 
 `TMPLUS_DATA_DIR` points the app at a different data folder, so tests never touch your real history or settings.
 
-Debug builds have a visual self-test: it opens every tab, saves a screenshot of each as BMP into the given folder and exits.
+Debug builds have a visual self-test: it opens every tab, saves a screenshot of each as BMP into the given folder and exits. The Storage steps scan the folder in `TMPLUS_SCAN`, or the current one.
 
 ```powershell
 $env:TMPLUS_SELFTEST = "$env:TEMP\tmplus-shots"; cargo run
@@ -81,7 +83,7 @@ src/
   selftest.rs    debug-only screenshot walkthrough
   ui/            one module per tab, plus charts and widgets
   win/           Win32 wrappers: processes (suspend, efficiency, dumps), services, startup,
-                 connections, file locks, exe metadata, tray + single instance, signatures,
+                 connections, file locks, storage scan, exe metadata, tray + single instance, signatures,
                  and process inspection (modules, threads, handles)
 ```
 

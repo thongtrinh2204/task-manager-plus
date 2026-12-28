@@ -14,18 +14,20 @@ pub enum Tab {
     Services,
     Startup,
     Network,
+    Storage,
     FileLocks,
     History,
     Alerts,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 8] = [
+    pub const ALL: [Tab; 9] = [
         Tab::Processes,
         Tab::Performance,
         Tab::Services,
         Tab::Startup,
         Tab::Network,
+        Tab::Storage,
         Tab::FileLocks,
         Tab::History,
         Tab::Alerts,
@@ -37,6 +39,7 @@ impl Tab {
             Tab::Services => "Services",
             Tab::Startup => "Startup",
             Tab::Network => "Network",
+            Tab::Storage => "Storage",
             Tab::FileLocks => "File locks",
             Tab::History => "History",
             Tab::Alerts => "Alerts",
@@ -48,11 +51,12 @@ impl Tab {
             Tab::Services => "Search services…",
             Tab::Startup => "Search startup apps…",
             Tab::Network => "Search process, address, port…",
+            Tab::Storage => "Filter by name, e.g. .iso",
             _ => "Search…",
         }
     }
     fn has_search(self) -> bool {
-        matches!(self, Tab::Processes | Tab::Services | Tab::Startup | Tab::Network)
+        matches!(self, Tab::Processes | Tab::Services | Tab::Startup | Tab::Network | Tab::Storage)
     }
 }
 
@@ -69,6 +73,8 @@ pub enum PerfItem {
 pub enum Nav {
     NetworkForPid(u32),
     Process(u32),
+    /// Find what is using this file or folder.
+    Locks(std::path::PathBuf),
     Perf(PerfItem),
 }
 
@@ -91,13 +97,14 @@ pub struct App {
     icons: Icons,
     toasts: Toasts,
     tab: Tab,
-    search: [String; 8],
+    search: [String; 9],
     elevated: bool,
     processes: ui::processes::View,
     performance: ui::performance::View,
     services: ui::services::View,
     startup: ui::startup::View,
     network: ui::network::View,
+    storage: ui::storage::View,
     locks: ui::filelocks::View,
     history: ui::history::View,
     alerts: ui::alerts::View,
@@ -145,6 +152,7 @@ impl App {
             services: Default::default(),
             startup: Default::default(),
             network: Default::default(),
+            storage: Default::default(),
             locks: Default::default(),
             history: Default::default(),
             #[cfg(debug_assertions)]
@@ -165,8 +173,12 @@ impl App {
             ui.spacing_mut().item_spacing.x = 4.0;
             logo(ui);
             ui.add_space(6.0);
-            ui.label(RichText::new("Task Manager+").size(17.0).strong());
-            ui.add_space(18.0);
+            // Narrow window: the tabs need the room more than the title does.
+            let narrow = ui.available_width() < 1200.0;
+            if !narrow {
+                ui.label(RichText::new("Task Manager+").size(17.0).strong());
+                ui.add_space(18.0);
+            }
             let unread = self.shared.alert_log.lock().unwrap().len().saturating_sub(self.alerts_seen);
             for t in Tab::ALL {
                 let selected = self.tab == t;
@@ -204,7 +216,7 @@ impl App {
                     ui.label(RichText::new("● Administrator").color(theme::OK).size(12.0))
                         .on_hover_text("Running elevated: services, other users' processes and HKLM startup entries can be managed.");
                 } else if ui
-                    .button("Run as administrator")
+                    .button(if narrow { "Run as admin" } else { "Run as administrator" })
                     .on_hover_text("Restart elevated to manage services, system processes and machine-wide startup apps")
                     .clicked()
                 {
@@ -450,7 +462,7 @@ impl App {
         });
     }
 
-    fn handle_nav(&mut self, nav: Nav) {
+    fn handle_nav(&mut self, ctx: &egui::Context, nav: Nav) {
         match nav {
             Nav::NetworkForPid(pid) => {
                 self.network.filter_pid(pid);
@@ -464,6 +476,10 @@ impl App {
             Nav::Perf(item) => {
                 self.performance.select(item);
                 self.tab = Tab::Performance;
+            }
+            Nav::Locks(path) => {
+                self.locks.start_scan(ctx, path);
+                self.tab = Tab::FileLocks;
             }
         }
     }
@@ -560,7 +576,8 @@ impl eframe::App for App {
                 Tab::Network => self.network.release(),
                 Tab::FileLocks => self.locks.release(),
                 Tab::History => self.history.release(),
-                Tab::Performance | Tab::Alerts => {}
+                // Storage keeps its (small) results: scanning again takes a while.
+                Tab::Performance | Tab::Storage | Tab::Alerts => {}
             }
             self.prev_tab = self.tab;
         }
@@ -590,7 +607,9 @@ impl eframe::App for App {
                 // Our own history file is held open by the sampler: a guaranteed hit.
                 self.locks.start_scan(&ctx, crate::history::path());
             }
-            if first
+            if first && setup >= 10 {
+                self.storage.selftest_setup(&ctx, setup);
+            } else if first
                 && setup > 0
                 && let Some(snap) = &self.snap
             {
@@ -638,13 +657,14 @@ impl eframe::App for App {
                     Tab::Services => self.services.ui(ui, &mut cx),
                     Tab::Startup => self.startup.ui(ui, &mut cx),
                     Tab::Network => self.network.ui(ui, &mut cx),
+                    Tab::Storage => self.storage.ui(ui, &mut cx),
                     Tab::FileLocks => self.locks.ui(ui, &mut cx),
                     Tab::History => self.history.ui(ui, &mut cx),
                     Tab::Alerts => self.alerts.ui(ui, &mut cx),
                 }
             });
         if let Some(n) = nav {
-            self.handle_nav(n);
+            self.handle_nav(&ctx, n);
         }
         self.toasts.show(&ctx);
     }

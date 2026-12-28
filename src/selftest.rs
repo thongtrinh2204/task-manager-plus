@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// (tab, setup code handled by the app on the step's first frame, file name)
-const STEPS: [(Tab, u8, &str); 14] = [
+const STEPS: [(Tab, u8, &str); 17] = [
     (Tab::Processes, 0, "Processes"),
     (Tab::Processes, 1, "Tree-DetailsGeneral"),
     (Tab::Processes, 2, "DetailsModules"),
@@ -24,6 +24,10 @@ const STEPS: [(Tab, u8, &str); 14] = [
     (Tab::Alerts, 0, "Alerts"),
     (Tab::Processes, 0, "Processes-again"),
     (Tab::Processes, 5, "SortedByCpu"),
+    // Scans `TMPLUS_SCAN`, or the current folder.
+    (Tab::Storage, 10, "Storage-Browse"),
+    (Tab::Storage, 11, "Storage-Folders"),
+    (Tab::Storage, 12, "Storage-Files"),
 ];
 const SETTLE: Duration = Duration::from_millis(3500);
 

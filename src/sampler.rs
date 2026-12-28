@@ -77,6 +77,7 @@ pub struct GpuStat {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(test, derive(Default))]
 pub struct Snapshot {
     pub seq: u64,
     pub cpu: f32,
@@ -121,6 +122,7 @@ pub struct Hardware {
     pub product: Option<String>,
 }
 
+#[cfg_attr(test, derive(Default))]
 pub struct Shared {
     latest: Mutex<Option<Arc<Snapshot>>>,
     pub interval_ms: AtomicU64,

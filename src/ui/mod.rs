@@ -10,6 +10,9 @@ pub mod performance;
 pub mod processes;
 pub mod services;
 pub mod startup;
+pub mod storage;
+#[cfg(test)]
+pub mod testing;
 pub mod widgets;
 
 use crate::sampler::{Shared, Snapshot};
@@ -269,6 +272,12 @@ pub fn heat_bg(ui: &mut egui::Ui, fraction: f32) {
         let r = ui.max_rect().expand2(egui::vec2(4.0, 2.0));
         ui.painter().rect_filled(r, 0, c);
     }
+}
+
+/// For tables with clickable rows: egui makes label text selectable by default, and
+/// then clicking on a name selects text instead of the row.
+pub fn rows_take_clicks(ui: &mut egui::Ui) {
+    ui.style_mut().interaction.selectable_labels = false;
 }
 
 /// Right-aligned text inside a table cell.

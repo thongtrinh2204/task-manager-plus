@@ -31,6 +31,7 @@ impl View {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, cx: &mut Cx) {
+        super::rows_take_clicks(ui);
         let ctx = ui.ctx().clone();
         if !self.loaded {
             self.loaded = true;

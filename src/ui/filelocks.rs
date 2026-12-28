@@ -25,7 +25,6 @@ impl View {
         }
     }
 
-    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     pub fn start_scan(&mut self, ctx: &egui::Context, path: PathBuf) {
         self.path = path.display().to_string();
         self.scan(ctx);

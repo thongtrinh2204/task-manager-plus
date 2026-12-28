@@ -96,6 +96,7 @@ impl Details {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, cx: &mut Cx) -> Outcome {
+        ui.style_mut().interaction.selectable_labels = true; // paths, hashes… are worth copying
         let ctx = ui.ctx().clone();
         if let Some(g) = self.general_job.poll() {
             self.general = Some(g);
